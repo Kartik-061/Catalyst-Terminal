@@ -71,6 +71,9 @@ _H2_GOVERNANCE_RISK_CODES: frozenset[str] = frozenset(
     }
 )
 _H2_GOVERNANCE_WATCH_CODES: frozenset[str] = frozenset({"INSIDER_CLUSTER_SELLING"})
+_EVENT_STUDY_IGNORED_CALENDAR_CODES: frozenset[str] = frozenset(
+    {"PRE_EARNINGS_BINARY_RISK", "PRE_EARNINGS_UPCOMING"}
+)
 _REACTION_OFFSETS: tuple[int, ...] = (0, 1, 2, 3, 4, 5)
 _DRIFT_OFFSETS: tuple[int, ...] = (5, 20)
 
@@ -244,9 +247,12 @@ def _run_event_study(
             continue
 
         report = _evaluate_symbol_as_of(store, filing.symbol, eff_utc, thresholds)
-        if any(f.severity == ForensicFlagSeverity.RISK for f in report.flags):
+        bucket_flags = tuple(
+            f for f in report.flags if f.code not in _EVENT_STUDY_IGNORED_CALENDAR_CODES
+        )
+        if any(f.severity == ForensicFlagSeverity.RISK for f in bucket_flags):
             bucket = "RISK"
-        elif any(f.severity == ForensicFlagSeverity.WATCH for f in report.flags):
+        elif any(f.severity == ForensicFlagSeverity.WATCH for f in bucket_flags):
             bucket = "WATCH"
         else:
             bucket = "CLEAN_INFO"

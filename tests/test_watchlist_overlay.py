@@ -589,3 +589,58 @@ def test_no_mcp_or_external_ai_imports_in_src() -> None:
                     assert alias.name.split(".")[0] not in {"mcp", "bigdata", "openai", "anthropic"}
             if isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] not in {"mcp", "bigdata", "openai", "anthropic"}
+
+
+def test_sync_cohort_rotates_session_periodically_without_closing_injected(
+    tmp_path: Path,
+) -> None:
+    warmups: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if req.url.path.startswith("/companies-listing/"):
+            warmups.append(url)
+            return httpx.Response(200, text="<html>ok</html>", headers={"Set-Cookie": "nsit=1"})
+        if "integrated-filing-results" in url:
+            return httpx.Response(200, json={"size": 50, "page": 1, "totalCount": 0, "data": []})
+        return httpx.Response(200, json={"data": []} if ("pit" in url or "sast" in url) else [])
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = NseDisclosuresClient(
+            session=NseHttpSession(
+                http_client=http_client,
+                min_request_interval_seconds=0.0,
+                max_retries=0,
+            ),
+            cache=DiskResponseCache(root=tmp_path / "cache"),
+        )
+        with PitStore(":memory:") as store:
+            with pytest.raises(ValueError, match="session_rotate_every"):
+                sync_cohort(
+                    ("S1",),
+                    client=client,
+                    store=store,
+                    now_utc=_utc(2026, 12, 31, 12, 0, 0),
+                    index_key=None,
+                    session_rotate_every=0,
+                )
+            with pytest.raises(ValueError, match="session_rotate_every"):
+                sync_cohort(
+                    ("S1",),
+                    client=client,
+                    store=store,
+                    now_utc=_utc(2026, 12, 31, 12, 0, 0),
+                    index_key=None,
+                    session_rotate_every=True,
+                )
+            sync_cohort(
+                ("S1", "S2", "S3", "S4", "S5"),
+                client=client,
+                store=store,
+                now_utc=_utc(2026, 12, 31, 12, 0, 0),
+                index_key=None,
+                session_rotate_every=2,
+            )
+            # Initial warmup (before batch pledge) + resets before S3 (idx=2) and S5 (idx=4) => 3!
+            assert len(warmups) == 3
+            assert http_client.is_closed is False

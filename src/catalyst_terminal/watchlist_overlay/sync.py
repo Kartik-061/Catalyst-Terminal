@@ -123,8 +123,15 @@ def sync_cohort(
     include_governance: bool = False,
     include_legacy: bool = False,
     force_refresh: bool = False,
+    session_rotate_every: int | None = 20,
 ) -> CohortSyncSummary:
     """Sync cohort sequentially (<=1 worker) with non-fatal batch feeds and error isolation."""
+    if session_rotate_every is not None and (
+        isinstance(session_rotate_every, bool) or session_rotate_every <= 0
+    ):
+        raise ValueError(
+            f"session_rotate_every must be positive int or None, got {session_rotate_every!r}"
+        )
     unique_syms = tuple(dict.fromkeys(normalize_nse_symbol(s) for s in symbols))
     batch_warnings: list[str] = []
     securities_upserted = 0
@@ -153,18 +160,22 @@ def sync_cohort(
     except _SYNC_ERRORS as exc:
         batch_warnings.append(f"event_calendar: {type(exc).__name__}: {exc}")
 
-    results = tuple(
-        _sync_single_symbol(
-            sym,
-            client=client,
-            store=store,
-            now_utc=now_utc,
-            include_governance=include_governance,
-            include_legacy=include_legacy,
-            force_refresh=force_refresh,
+    results_list: list[SymbolSyncResult] = []
+    for idx, sym in enumerate(unique_syms):
+        if session_rotate_every is not None and idx > 0 and idx % session_rotate_every == 0:
+            client.session.reset_session()
+        results_list.append(
+            _sync_single_symbol(
+                sym,
+                client=client,
+                store=store,
+                now_utc=now_utc,
+                include_governance=include_governance,
+                include_legacy=include_legacy,
+                force_refresh=force_refresh,
+            )
         )
-        for sym in unique_syms
-    )
+    results = tuple(results_list)
     return CohortSyncSummary(
         synced_at_utc=now_utc,
         index_key=index_key,

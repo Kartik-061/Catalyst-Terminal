@@ -1007,5 +1007,81 @@ def test_runner_rejects_normalized_symbol_key_collisions() -> None:
             )
 
 
+def test_event_study_ignores_same_day_earnings_calendar_flag_for_bucketing() -> None:
+    dates = _trading_days(date(2026, 1, 1), 35)
+    release_dt = date(2026, 1, 20)
+    release_utc = _utc(2026, 1, 20, 11, 0, 0)  # 16:30 IST on meeting_date == release_dt!
+    bars = {"CLEANEV": _make_bars("CLEANEV", dates, start_px=100.0, daily_mult=1.002)}
+    bench = BenchmarkSeries(
+        name="MIDCAP 150 TRI",
+        series_type=BenchmarkSeriesType.TRI,
+        bars=tuple(BenchmarkBar(d, close=1000.0 * (1.001**i)) for i, d in enumerate(dates)),
+    )
+    with PitStore(":memory:") as store:
+        store.upsert_securities(
+            (IndexConstituentRecord("CLEANEV", "Clean Ev", "IT", "EQ", "INE001A01001", "M150"),),
+            updated_at_utc=_utc(2026, 1, 1),
+        )
+        store.upsert_board_meetings(
+            (
+                BoardMeetingRecord(
+                    "CLEANEV",
+                    "INE001A01001",
+                    "Clean Ev",
+                    release_dt,
+                    "Results",
+                    "Q3 results meeting",
+                    _utc(2026, 1, 10, 10, 0, 0),
+                    None,
+                ),
+            ),
+            seen_at_utc=_utc(2026, 1, 10, 10, 0, 0),
+        )
+        store.ingest_integrated_batch(
+            IntegratedFilingsBatch(
+                "CLEANEV",
+                (
+                    FilingMetadata(
+                        "e1",
+                        "CLEANEV",
+                        "Clean Ev",
+                        "financials",
+                        FilingRevisionType.ORIGINAL,
+                        ConsolidationScope.CONSOLIDATED,
+                        date(2025, 12, 31),
+                        False,
+                        release_utc,
+                        None,
+                        release_utc,
+                        release_utc,
+                        AvailabilitySource.BROADCAST,
+                        None,
+                        None,
+                        None,
+                        False,
+                    ),
+                ),
+                {},
+                (),
+                0,
+                (),
+                False,
+            ),
+            ingested_at_utc=release_utc,
+        )
+        report = run_preregistered_ablation(
+            store=store,
+            bars_by_symbol=bars,
+            benchmark=bench,
+            start_date=dates[0],
+            end_date=dates[-1],
+            n_resamples=1000,
+        )
+    assert len(report.event_study.observations) == 1
+    obs = report.event_study.observations[0]
+    assert obs.severity_bucket == "CLEAN_INFO"
+    assert "PRE_EARNINGS_BINARY_RISK" in obs.flag_codes  # preserved for auditability!
+
+
 
 

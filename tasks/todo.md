@@ -199,4 +199,27 @@
 ## Checkpoint: V1.1 Complete
 - [x] `ruff`, `mypy --strict`, `floor_guard.py`, `runpy -W error::RuntimeWarning`, `pytest --cov-branch`
 - [x] Commit V1.1 on `main` (zero `data/` or caches staged)
-- [ ] Re-run live Forge-30 `sync` + `overlay` + `triage` and report updated triage table
+- [x] Re-run live Forge-30 `sync` + `overlay` + `triage` and report updated triage table
+
+
+---
+
+# V1.2 Event-Study Bucketing & Scale Tasks
+
+## Task V1.2-1: TDD clean Event Study bucketing (`ablation_audit/runner.py`)
+- **Verify:** `uv run pytest tests/test_ablation_audit.py -k same_day_earnings`
+
+## Task V1.2-2: TDD 6 additive read indexes (`pit_store/schema.py`)
+- **Verify:** `uv run pytest tests/test_pit_store.py -k read_indexes`
+
+## Task V1.2-3: TDD `reset_session()` & `session_rotate_every=20` (`session.py`, `sync.py`)
+- **Verify:** `uv run pytest tests/test_nse_cache_session.py tests/test_watchlist_overlay.py -k rotate`
+
+## Task V1.2-4: TDD `--initial-capital` on `catalyst ablation` (`reporter_cli/cli.py`)
+- **Verify:** `uv run pytest tests/test_reporter_cli.py -k initial_capital`
+
+## Checkpoint: V1.2 Complete
+- [x] V1.1 live Forge-30 `sync` + `overlay` + `triage` completed (`d92a560`, `OK=29 PARTIAL=1 SYNC_ERROR=0`)
+- [x] `ruff`, `mypy --strict`, `floor_guard.py`, `runpy -W error::RuntimeWarning`, `pytest --cov-branch`
+- [x] Commit V1.2 on `main` (zero `data/` staged)
+- [ ] Re-run `catalyst ablation` at `₹10L` & `₹1 Cr` and report speedup + clean Event Study buckets

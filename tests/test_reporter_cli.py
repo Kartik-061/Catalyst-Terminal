@@ -911,3 +911,89 @@ def test_sync_forge_metadata_index_defaults_and_nonfatal_failure(tmp_path: Path)
     assert rc_warn == 0
     p_warn = json.loads((out_warn / "sync_summary.json").read_text(encoding="utf-8"))
     assert any("index_csv(midcap150)" in w for w in p_warn["batch_warnings"])
+
+
+def test_cli_ablation_initial_capital_flag_and_validation(tmp_path: Path) -> None:
+    import io
+
+    db_path = tmp_path / "pit.db"
+    with PitStore(db_path):
+        pass
+    ohlcv_dir = tmp_path / "ohlcv"
+    ohlcv_dir.mkdir()
+    dates = _trading_days(date(2026, 1, 1), 35)
+    (ohlcv_dir / "AAA.csv").write_text(
+        "date,open,close\n" + "\n".join(f"{d.isoformat()},5000,5010" for d in dates) + "\n",
+        encoding="utf-8",
+    )
+    bench_csv = tmp_path / "bench.csv"
+    bench_csv.write_text(
+        "date,close\n" + "\n".join(f"{d.isoformat()},1000" for d in dates) + "\n",
+        encoding="utf-8",
+    )
+
+    @contextmanager
+    def make_store(path: Path) -> Iterator[PitStore]:
+        with PitStore(path) as store:
+            yield store
+
+    for bad_cap in ("0", "-100", "nan"):
+        rc_bad = main(
+            [
+                "ablation",
+                "--db",
+                str(db_path),
+                "--ohlcv-dir",
+                str(ohlcv_dir),
+                "--benchmark-csv",
+                str(bench_csv),
+                "--benchmark-type",
+                "price_return_only",
+                "--start",
+                dates[0].isoformat(),
+                "--end",
+                dates[-1].isoformat(),
+                "--initial-capital",
+                bad_cap,
+                "--n-resamples",
+                "1000",
+                "--out-dir",
+                str(tmp_path / "bad"),
+            ],
+            store_factory=make_store,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        assert rc_bad == 2
+
+    out_ok = tmp_path / "ok"
+    rc_ok = main(
+        [
+            "ablation",
+            "--db",
+            str(db_path),
+            "--ohlcv-dir",
+            str(ohlcv_dir),
+            "--benchmark-csv",
+            str(bench_csv),
+            "--benchmark-type",
+            "price_return_only",
+            "--start",
+            dates[0].isoformat(),
+            "--end",
+            dates[-1].isoformat(),
+            "--initial-capital",
+            "10000000",
+            "--n-resamples",
+            "1000",
+            "--out-dir",
+            str(out_ok),
+        ],
+        store_factory=make_store,
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+    assert rc_ok == 0
+    payload = json.loads((out_ok / "ablation.json").read_text(encoding="utf-8"))
+    eq_day0 = payload["hypotheses"][0]["stress_results"][0]["equity_curve"][0]["after_tax_equity"]
+    assert eq_day0 == 10_000_000.0

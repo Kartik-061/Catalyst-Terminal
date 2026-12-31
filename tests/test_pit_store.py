@@ -943,3 +943,48 @@ def test_list_financial_filings_filters_category_and_window() -> None:
                 start_utc=_utc(2026, 6, 2, 0, 0, 0),
                 end_utc=_utc(2026, 6, 1, 0, 0, 0),
             )
+
+
+def test_read_indexes_added_idempotently_and_used_by_announcements_query(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "v1_upgrade.db"
+    # Simulate an existing V1 DB lacking the 6 new indexes
+    raw = sqlite3.connect(db_path)
+    raw.execute("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    raw.execute("INSERT INTO schema_meta (key, value) VALUES ('schema_version', '1')")
+    raw.commit()
+    raw.close()
+
+    with PitStore(db_path) as store:
+        assert store.schema_version == "1"
+
+    conn = sqlite3.connect(db_path)
+    try:
+        idx_names = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        expected = {
+            "idx_announcements_lookup",
+            "idx_board_meetings_lookup",
+            "idx_corporate_actions_lookup",
+            "idx_shareholding_lookup",
+            "idx_sast_lookup",
+            "idx_pit_insiders_lookup",
+        }
+        assert expected.issubset(idx_names)
+
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN "
+            "SELECT seq_id FROM announcements "
+            "WHERE symbol = ? "
+            "AND COALESCE(exchange_diss_ts_utc, announcement_ts_utc) IS NOT NULL "
+            "AND COALESCE(exchange_diss_ts_utc, announcement_ts_utc) <= ?",
+            ("COFORGE", "2026-12-31T00:00:00Z"),
+        ).fetchall()
+        plan_text = " ".join(str(r[3]) for r in plan)
+        assert "USING COVERING INDEX" in plan_text or "USING INDEX" in plan_text
+        assert "idx_announcements_lookup" in plan_text
+    finally:
+        conn.close()

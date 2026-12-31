@@ -111,6 +111,17 @@ class NseHttpSession:
         if client is not None:
             client.close()
 
+    def reset_session(self) -> None:
+        """Reset cookie jar and warmed origins (closes owned client; preserves injected)."""
+        with self._lock:
+            owned = self._owned_client
+            self._owned_client = None
+            self._warmed_origins.clear()
+            if owned is None and self._http_client is not None:
+                self._http_client.cookies.clear()
+        if owned is not None:
+            owned.close()
+
     def __enter__(self) -> Self:
         return self
 

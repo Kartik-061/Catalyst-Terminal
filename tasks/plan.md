@@ -158,3 +158,17 @@ Source spec: [spec/SPEC-v1_1-live-hardening.md](../spec/SPEC-v1_1-live-hardening
 - [x] Task V1.1-2: TDD `forensics_engine/events.py` (authority + enforcement `REGULATORY_OR_TAX_NOTICE` + 6-token boilerplate exclusion), `forensics_engine/quality.py` (directional `CONSOL_STANDALONE_CFO_DIVERGENCE` keeping opposite-sign `RISK` and restricting same-sign `WATCH` to `gap < 0`), and `forensics_engine/scorer.py` (`INFO: NO_NSE_FILINGS_AVAILABLE` when `not snapshot.filings`; `ForensicsThresholds` untouched).
 - [x] Task V1.1-3: TDD `reporter_cli/cli.py` (`--metadata-index {none,midcap150,nifty500}`, defaulting `midcap150` on `--universe forge` / `none` on `--universe symbols`, single fetch before `sync_cohort` bulk pledges, non-fatal `batch_warnings` on index fetch error).
 - [x] Checkpoint: `ruff`, `mypy --strict`, `floor_guard.py`, `runpy -W error::RuntimeWarning`, `pytest --cov-branch` (`>= 90.30%` within tolerance), commit on `main`, re-run live Forge-30 `sync` + `overlay` + `triage`.
+
+
+---
+
+# V1.2 Event-Study Bucketing & Scale Plan
+
+Source spec: [spec/SPEC-v1_2-event-and-scale.md](../spec/SPEC-v1_2-event-and-scale.md)
+
+## Tasks
+- [x] Task V1.2-1: TDD clean Event Study bucketing (`ablation_audit/runner.py`) excluding `PRE_EARNINGS_BINARY_RISK` / `PRE_EARNINGS_UPCOMING` from post-release bucket classification while preserving `flag_codes` and untouched `H3`/`H5` deferral.
+- [x] Task V1.2-2: TDD 6 additive SQLite composite read indexes (`pit_store/schema.py`, keeping `SCHEMA_VERSION = "1"`) + `EXPLAIN QUERY PLAN` test confirming `USING INDEX` on `announcements`.
+- [x] Task V1.2-3: TDD `NseHttpSession.reset_session()` (`nse_client/session.py`) + `sync_cohort(..., session_rotate_every=20)` (`watchlist_overlay/sync.py`) clearing owned/injected cookies under `self._lock` without closing injected clients.
+- [x] Task V1.2-4: TDD `--initial-capital` CLI option on `catalyst ablation` (`reporter_cli/cli.py`).
+- [x] Checkpoint: `ruff`, `mypy --strict`, `floor_guard.py`, `runpy -W error::RuntimeWarning`, `pytest --cov-branch`, commit V1.2 on `main`, re-run `catalyst ablation` at `₹10L` and `₹1 Cr` on `data/live/catalyst_pit.db`.

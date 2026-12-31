@@ -297,3 +297,45 @@ def test_session_warm_origin_wraps_connect_error_as_nse_fetch_error() -> None:
         )
         with pytest.raises(NseFetchError, match="Warmup request failed"):
             sess.get_text("https://www.nseindia.com/api/corporate-pledgedata")
+
+
+def test_session_reset_rotates_owned_and_clears_injected_cookies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Owned client gets closed & recreated on reset_session()
+    created: list[httpx.Client] = []
+    real_client = httpx.Client
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.startswith("/companies-listing/"):
+            return httpx.Response(200, text="ok", headers={"Set-Cookie": "nsit=v1; Path=/"})
+        return httpx.Response(200, json={"ok": True})
+
+    transport = httpx.MockTransport(handler)
+
+    def make_client(**_kw: object) -> httpx.Client:
+        c = real_client(transport=transport)
+        created.append(c)
+        return c
+
+    monkeypatch.setattr(httpx, "Client", make_client)
+
+    with NseHttpSession(min_request_interval_seconds=0.0) as sess:
+        sess.get_text("https://www.nseindia.com/api/event-calendar")
+        sess.reset_session()
+        sess.get_text("https://www.nseindia.com/api/event-calendar")
+    assert len(created) == 2
+    assert created[0].is_closed is True
+    assert created[1].is_closed is True
+
+    # Injected client stays OPEN while cookies are cleared
+    injected = httpx.Client(transport=transport)
+    try:
+        sess_inj = NseHttpSession(http_client=injected, min_request_interval_seconds=0.0)
+        sess_inj.get_text("https://www.nseindia.com/api/event-calendar")
+        assert "nsit" in injected.cookies
+        sess_inj.reset_session()
+        assert injected.is_closed is False
+        assert "nsit" not in injected.cookies
+    finally:
+        injected.close()

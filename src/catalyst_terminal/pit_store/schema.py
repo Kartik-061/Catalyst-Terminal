@@ -309,6 +309,30 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         xbrl_url TEXT
     )
     """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_announcements_lookup
+    ON announcements (symbol, COALESCE(exchange_diss_ts_utc, announcement_ts_utc), seq_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_board_meetings_lookup
+    ON board_meetings (symbol, announced_ts_utc, meeting_date)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_corporate_actions_lookup
+    ON corporate_actions (symbol, broadcast_ts_utc, ex_date)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_shareholding_lookup
+    ON shareholding (symbol, broadcast_ts_utc, period_end, record_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_sast_lookup
+    ON sast_filings (symbol, reported_ts_utc, application_no)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_pit_insiders_lookup
+    ON pit_insiders (symbol, reported_ts_utc, did)
+    """,
 )
 
 

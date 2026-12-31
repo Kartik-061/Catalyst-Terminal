@@ -14,6 +14,7 @@ from typing import TextIO
 from catalyst_terminal.ablation_audit import (
     AblationError,
     BenchmarkSeriesType,
+    ExecutionFrictionConfig,
     format_ablation_json,
     load_benchmark_csv,
     load_ohlcv_directory,
@@ -191,6 +192,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--block-size", type=int, default=5)
     p_ab.add_argument("--n-resamples", type=int, default=2000)
     p_ab.add_argument("--seed", type=int, default=20261231)
+    p_ab.add_argument(
+        "--initial-capital",
+        type=float,
+        default=ExecutionFrictionConfig().initial_capital_inr,
+    )
     p_ab.add_argument("--delistings-included", action="store_true")
     p_ab.add_argument("--pit-constituents-supplied", action="store_true")
     p_ab.add_argument("--out-dir", default=DEFAULT_OUT_DIR)
@@ -353,6 +359,7 @@ def _run_ablation(
         series_type=series_type,
         benchmark_name=str(args.benchmark_name),
     )
+    friction_cfg = ExecutionFrictionConfig(initial_capital_inr=float(args.initial_capital))
     with store_factory(db_path) as store:
         report = run_preregistered_ablation(
             store=store,
@@ -360,6 +367,7 @@ def _run_ablation(
             benchmark=benchmark,
             start_date=start_dt,
             end_date=end_dt,
+            config=friction_cfg,
             block_size=int(args.block_size),
             n_resamples=int(args.n_resamples),
             seed=int(args.seed),
