@@ -139,7 +139,7 @@ Every HTML dashboard is **single-file, zero external CDN/font/script, zero `inne
 
 ## Testing Strategy
 
-- **Framework:** `pytest` + `pytest-cov` (`--cov-branch`), 100% offline (`tmp_path` + `MockTransport` + autouse socket blocker; zero access to `data/live/` or `E:\Project CODEX\Forge-Terminal`).
+- **Framework:** `pytest` + `pytest-cov` (`--cov-branch`), 100% offline (`tmp_path` + `MockTransport` + autouse socket blocker; zero access to `data/live/` or `<workspace-root>/Forge-Terminal`).
 - **Key Tests (`tests/test_reporter_cli.py`):**
   - `python -m catalyst_terminal.reporter_cli --help` subprocess check with `-W error::RuntimeWarning` confirming zero `runpy` pre-import warnings!
   - `io_safety.py`: rejects empty/whitespace/`.`/`..`/NUL paths, rejects symlink file and symlink ancestor dir (skipping gracefully only? No — never skip tests! On Windows if unprivileged symlink creation fails, test via monkeypatched `Path.is_symlink`, keeping zero `@pytest.mark.skip`!). Tests `csv_safe_cell` (`=`, `+`, `-`, `@`, `\t`, `\r`, leading-space variants), `sanitize_terminal_text` (ANSI CSI + `\r\n\x00\x07`), `escape_html` (`<script>`, quotes, `&`), `atomic_write_text` failure cleanup leaving target untouched.

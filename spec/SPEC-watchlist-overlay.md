@@ -66,7 +66,7 @@ tests/
   - Validates `records_dir` (and optional `rotation_csv`) via symlink-free `(path, *path.parents)` check, **refusing any file not ending in `.csv`** (defensively rejects `.db`, `.sqlite*`, `.env`, `.json`, `.txt`) and enforcing `^\d{4}-\d{2}-\d{2}-(seed|rotation)\.csv$` naming.
   - Strips blank and `#` comment lines before header parsing (`symbol,qty,entry_price` for seed; `date,symbol,side,qty,price` for rotation). Applies sorted rotation CSVs up to and including `rotation_csv` (or the latest dated rotation CSV when `rotation_csv is None`).
   - Normalizes every symbol via `normalize_nse_symbol` (preserving `&` and `-` tickers like `GVT&D`, `NAM-INDIA`). `BUY` adds qty; `SELL` rejects unknown symbols (`OverlayValidationError`) and clears the holding when `remaining <= 0.02` (matching 2-decimal log rounding documented in Forge seed CSVs). Returns sorted unique active symbol tuple + source CSV names.
-  - **Zero runtime dependency during `pytest`:** tests construct synthetic `tmp_path` seed/rotation CSVs and never read `E:\Project CODEX\Forge-Terminal\`.
+  - **Zero runtime dependency during `pytest`:** tests construct synthetic `tmp_path` seed/rotation CSVs and never read `<workspace-root>/Forge-Terminal/`.
 
 ### 2. Resilient Sequential Cohort Sync (`sync.py`)
 - `sync_cohort(symbols: Sequence[str], *, client: NseDisclosuresClient, store: PitStore, now_utc: datetime, index_key: str | None = "midcap150", include_governance: bool = False, include_legacy: bool = False) -> CohortSyncSummary`:
@@ -105,7 +105,7 @@ tests/
 
 ## Testing Strategy
 
-- **Framework:** `pytest` + `pytest-cov` (`--cov-branch`), 100% offline (`tmp_path` + `:memory:` + `MockTransport` + autouse socket blocker; zero reads from `E:\Project CODEX\Forge-Terminal\`).
+- **Framework:** `pytest` + `pytest-cov` (`--cov-branch`), 100% offline (`tmp_path` + `:memory:` + `MockTransport` + autouse socket blocker; zero reads from `<workspace-root>/Forge-Terminal/`).
 - **Key Tests (`tests/test_watchlist_overlay.py`):**
   - Synthetic `seed.csv` + multiple `YYYY-MM-DD-rotation.csv` (explicit `--rotation-csv` pinning, `BUY`/`SELL` netting, `.db`/`.env` refusal, symlink refusal).
   - Sequential cohort sync: verifies bulk `pledge:all` fetched **once**, index CSV fetched **once**, `list_archived_seq_ids` skips redundant XBRL downloads, and a simulated `403`/`500`/malformed XML on 1 symbol records `SYNC_ERROR` while the other symbols succeed cleanly.

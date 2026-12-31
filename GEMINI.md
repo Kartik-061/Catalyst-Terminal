@@ -1,8 +1,8 @@
 # Project CODEX — Workspace Rules & Institutional Memory (`Catalyst-Terminal`)
 
-## Who We Are & Ecosystem Context (`E:\Project CODEX`)
+## Who We Are & Ecosystem Context (`<workspace-root>`)
 This project belongs to **Project CODEX**, a quantitative research and personal portfolio engineering ecosystem in India.
-You have sibling reference repos under the parent `E:\Project CODEX` workspace (strictly **READ-ONLY** unless explicitly told otherwise):
+You have sibling reference repos under the parent `<workspace-root>` workspace (strictly **READ-ONLY** unless explicitly told otherwise):
 
 - **Completed Flagship (`Prism-V2`)**: Passive multi-asset ETF allocator, SQLite FIFO tax ledger (4 Indian regimes + Sec 112A March harvesting), manual CNC LIMIT CLI, and public zero-key NSE ETF iNAV/liquidity monitor (`121` tests, `88.9%` branch cov, `mypy --strict`, `ruff`, AST `floor_guard.py`, `4/6 PASS / 2/6 FAIL` honest audit). **Reuse its engineering discipline and quality architecture—never dilute its standards.**
 - **Active Live Paper Benchmark (`Forge-Terminal`)**: NSE Nifty Midcap 150 top-30 EOM momentum (`27.08%` 4y net backtest CAGR, paper-incubating since `2026-10-06`). Frozen per `research/evaluation_protocol_2026-10-18.md` (`Catalyst-Terminal` may inspect its current holdings read-only as a test watchlist, **never** modify `Forge-Terminal` files or DBs).
@@ -43,4 +43,4 @@ Price-only equity engines (`Forge-Terminal`, `Alpha`, `QMOM`, `Atlas`) cannot se
 2. **Engineering Floor (Matches `Prism-V2`)**:
    - Python `3.13+` (`uv`), `from __future__ import annotations`, `mypy --strict`, `ruff` clean, `>= 80%` branch+line coverage (`pytest --cov-branch`), zero `# noqa` / `# type: ignore` / `# pragma` / stubs / empty `except`, offline tests `<= 30s` using `MockTransport` + `tmp_path` only.
 3. **Never HARK or Cherry-Pick**: Pre-register hypotheses and ablations (e.g., *Does quality/accrual filtering improve forward outcomes vs unfiltered cohort?*) BEFORE viewing results; report every failed gate transparently.
-4. **Zero Credential Leaks or Sibling Contamination**: Enforce strict `.gitignore` (`*.db`, `*.sqlite*`, `.env`, `*credentials*`, `data/live/`, `data/cache/`, `logs/`), sanitize untrusted exchange/company descriptions before CSV/HTML/JSON export (`allow_nan=False`), and keep `E:\Project CODEX\*` sibling repos strictly read-only.
+4. **Zero Credential Leaks or Sibling Contamination**: Enforce strict `.gitignore` (`*.db`, `*.sqlite*`, `.env`, `*credentials*`, `data/live/`, `data/cache/`, `logs/`), sanitize untrusted exchange/company descriptions before CSV/HTML/JSON export (`allow_nan=False`), and keep `<workspace-root>/*` (sibling Project CODEX repos) strictly read-only.
