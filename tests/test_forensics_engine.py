@@ -1063,3 +1063,79 @@ def test_thresholds_validate_all_fields_and_monotonic_ordering() -> None:
         ForensicsThresholds(insider_sell_min_txns=0)
     with pytest.raises(ForensicsValidationError):
         ForensicsThresholds(revision_churn_lookback_days=0)
+
+
+def test_v1_1_regulatory_regex_filters_boilerplate_and_keeps_enforcement() -> None:
+    as_of = _utc(2026, 12, 31, 10, 0, 0)
+    ts = _utc(2026, 12, 10, 10, 0, 0)
+    boilerplate = (
+        ("b1", "Trading Window", "Closure pursuant to SEBI (Prohibition of Insider Trading)"),
+        ("b2", "Certificate", "Certificate under SEBI (Depositories and Participants) Reg 2018"),
+        ("b3", "Updates", "Director is not debarred by any SEBI order"),
+        ("b4", "Updates", "Regulation 30 Reconstitution of Board Committees under SEBI LODR"),
+        ("b5", "Certificate", "Compliance under Regulation 74(5) of SEBI"),
+        ("b6", "Disclosure", "Disclosure under SEBI Takeover Regulations 31(4)"),
+    )
+    anns_neg = tuple(
+        AnnouncementRecord(sid, "CO", None, "Co", desc, txt, ts, ts, None, False)
+        for sid, desc, txt in boilerplate
+    )
+    rep_neg = evaluate_company_snapshot(_snapshot(symbol="CO", filings=(), announcements=anns_neg))
+    codes_neg = {f.code for f in rep_neg.flags}
+    assert "REGULATORY_OR_TAX_NOTICE" not in codes_neg
+    assert any(
+        f.code == "NO_NSE_FILINGS_AVAILABLE" and f.severity == ForensicFlagSeverity.INFO
+        for f in rep_neg.flags
+    )
+
+    for desc, txt in (
+        ("General Updates", "SEBI penalty under Regulation 30 paid for non-compliance"),
+        ("General Updates", "Stay on GST demand order received by subsidiary"),
+        ("Updates", "Income tax search and seizure raid conducted at office"),
+    ):
+        ann = AnnouncementRecord("p1", "CO", None, "Co", desc, txt, ts, ts, None, False)
+        rep_pos = evaluate_company_snapshot(
+            _snapshot(symbol="CO", filings=(), as_of_utc=as_of, announcements=(ann,))
+        )
+        assert "REGULATORY_OR_TAX_NOTICE" in {f.code for f in rep_pos.flags}
+
+
+def test_v1_1_directional_consol_standalone_cfo_divergence_suppresses_positive_watch() -> None:
+    consol_higher = _stored_filing(
+        seq_id="ch",
+        symbol="GLOB",
+        period_start=date(2026, 4, 1),
+        period_end=date(2026, 9, 30),
+        scope=ConsolidationScope.CONSOLIDATED,
+        facts=(
+            _fact(
+                "CashFlowsFromUsedInOperatingActivities",
+                2_000_000_000.0,
+                start=date(2026, 4, 1),
+                end=date(2026, 9, 30),
+            ),
+        ),
+    )
+    sa_lower = _stored_filing(
+        seq_id="sl",
+        symbol="GLOB",
+        period_start=date(2026, 4, 1),
+        period_end=date(2026, 9, 30),
+        scope=ConsolidationScope.STANDALONE,
+        facts=(
+            _fact(
+                "CashFlowsFromUsedInOperatingActivities",
+                600_000_000.0,
+                start=date(2026, 4, 1),
+                end=date(2026, 9, 30),
+            ),
+        ),
+    )
+    rep = evaluate_company_snapshot(
+        _snapshot(symbol="GLOB", filings=(consol_higher,)),
+        standalone_snapshot=_snapshot(
+            symbol="GLOB", filings=(sa_lower,), scope=ConsolidationScope.STANDALONE
+        ),
+    )
+    assert rep.consol_standalone_cfo_gap_inr.value == pytest.approx(1_400_000_000.0)
+    assert "CONSOL_STANDALONE_CFO_DIVERGENCE" not in {f.code for f in rep.flags}

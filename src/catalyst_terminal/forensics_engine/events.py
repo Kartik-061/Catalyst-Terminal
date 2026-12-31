@@ -22,6 +22,21 @@ from catalyst_terminal.pit_store.queries import AsOfSnapshot
 
 NSE_CLOSE_IST = time(15, 30, 0)
 
+_REG_AUTH = (
+    r"(?:sebi|rbi|income\s+tax|\bit\b|gst|enforcement\s+directorate|\bed\b|"
+    r"cbi|sfio|customs|tax\s+authorit\w*|tribunal)"
+)
+_REG_ACT = (
+    r"(?:show[\s-]+cause|\bscn\b|adjudicat\w*|penalt\w*|\bfine\b|\bfined\b|"
+    r"search\s+and\s+seizure|\bed\s+search\b|\braid\w*\b|investigat\w*|"
+    r"demand\s+order|prosecut\w*|freez\w*|restrain\w*)"
+)
+_REG_BOILERPLATE_RE = re.compile(
+    r"(?:trading\s+window|depositories\s+and\s+participants|not\s+debarred|"
+    r"reconstitution|regulation\s+74\s*\(5\)|takeover\s+regulations)",
+    re.IGNORECASE,
+)
+
 _ANNOUNCEMENT_RULES: tuple[tuple[str, ForensicFlagSeverity, re.Pattern[str]], ...] = (
     (
         "AUDITOR_RESIGNATION",
@@ -41,7 +56,11 @@ _ANNOUNCEMENT_RULES: tuple[tuple[str, ForensicFlagSeverity, re.Pattern[str]], ..
     (
         "REGULATORY_OR_TAX_NOTICE",
         ForensicFlagSeverity.WATCH,
-        re.compile(r"\b(sebi|income tax|gst|show cause|penalty|ed\s+search|raid)\b", re.IGNORECASE),
+        re.compile(
+            rf"\b(?:{_REG_AUTH})\b.{{0,120}}\b(?:{_REG_ACT})\b|"
+            rf"\b(?:{_REG_ACT})\b.{{0,120}}\b(?:{_REG_AUTH})\b",
+            re.IGNORECASE,
+        ),
     ),
     (
         "RESTATEMENT_OR_REVISION",
@@ -98,6 +117,8 @@ def evaluate_events(
         haystack = f"{ann.desc} {ann.text}"
         for code, severity, pattern in _ANNOUNCEMENT_RULES:
             if code in seen_codes:
+                continue
+            if code == "REGULATORY_OR_TAX_NOTICE" and _REG_BOILERPLATE_RE.search(haystack):
                 continue
             if pattern.search(haystack):
                 seen_codes.add(code)

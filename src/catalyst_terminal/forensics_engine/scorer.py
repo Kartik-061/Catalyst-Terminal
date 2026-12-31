@@ -82,7 +82,16 @@ def evaluate_company_snapshot(
         thresholds=thresholds,
     )
     event_flags = evaluate_events(snapshot, thresholds=thresholds)
-    all_flags = _sort_flags([*quality.flags, *gov_flags, *event_flags])
+    extra_flags: list[ForensicFlag] = []
+    if not snapshot.filings:
+        extra_flags.append(
+            ForensicFlag(
+                "NO_NSE_FILINGS_AVAILABLE",
+                ForensicFlagSeverity.INFO,
+                "No NSE financial filings available (e.g. BSE-primary or unsynced)",
+            )
+        )
+    all_flags = _sort_flags([*quality.flags, *gov_flags, *event_flags, *extra_flags])
 
     return CompanyForensicReport(
         symbol=snapshot.symbol,

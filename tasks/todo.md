@@ -178,3 +178,25 @@
 - [x] `python scripts/floor_guard.py`
 - [x] `uv run python -W error::RuntimeWarning -m catalyst_terminal.reporter_cli --help`
 - [x] `uv run pytest --cov=src/catalyst_terminal --cov-branch --cov-report=term-missing` (`>= 80%` diff, baseline `>= 90.25%` preserved, `<= 30s`)
+
+
+---
+
+# V1.1 Live-Hardening Tasks
+
+## Task V1.1-1: TDD `nse_client` transport wrap & per-filing XBRL resilience
+- **Acceptance:** `_warm_origin` wraps `httpx.HTTPError` → `NseFetchError`; `fetch_integrated_filings` catches `(ExternalPayloadError, NseFetchError)` per filing, records `xbrl(<seq_id>): ...` warning, retains valid filings/XBRLs, and leaves failed `seq_id` unarchived (`raw_sha256 IS NULL`).
+- **Verify:** `uv run pytest tests/test_nse_cache_session.py tests/test_nse_client.py`
+
+## Task V1.1-2: TDD `forensics_engine` regulatory regex, directional CFO gap & empty-filings INFO
+- **Acceptance:** `REGULATORY_OR_TAX_NOTICE` rejects 6-token boilerplate and matches paired authority+enforcement (`"SEBI penalty under Regulation 30"` triggers); `CONSOL_STANDALONE_CFO_DIVERGENCE` keeps signed metric + opposite-sign `RISK` + restricts same-sign `WATCH` to `consol_cfo < standalone_cfo`; `scorer.py` emits `INFO: NO_NSE_FILINGS_AVAILABLE` when `not snapshot.filings`; `ForensicsThresholds` unchanged.
+- **Verify:** `uv run pytest tests/test_forensics_engine.py`
+
+## Task V1.1-3: TDD `reporter_cli` `--metadata-index` enrichment
+- **Acceptance:** `--metadata-index {none,midcap150,nifty500}` defaults `midcap150` on `--universe forge`, `none` on `--universe symbols`; fetches & upserts once before `sync_cohort` bulk `upsert_pledges`; records non-fatal `batch_warnings` if index fetch fails.
+- **Verify:** `uv run pytest tests/test_reporter_cli.py`
+
+## Checkpoint: V1.1 Complete
+- [x] `ruff`, `mypy --strict`, `floor_guard.py`, `runpy -W error::RuntimeWarning`, `pytest --cov-branch`
+- [x] Commit V1.1 on `main` (zero `data/` or caches staged)
+- [ ] Re-run live Forge-30 `sync` + `overlay` + `triage` and report updated triage table

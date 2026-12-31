@@ -38,7 +38,7 @@ Last reviewed: 2026-12-31 by Project CODEX
 
 | Metric | Today | Direction |
 |---|---|---|
-| Project line/branch coverage | 90.30% (Module 6 `reporter-cli` V1 baseline, 2026-12-31) | must not fall (tolerance 0.5%) |
+| Project line/branch coverage | 90.47% (V1.1 live-hardening baseline, 2026-12-31) | must not fall (tolerance 0.5%) |
 
 ## Exceptions
 

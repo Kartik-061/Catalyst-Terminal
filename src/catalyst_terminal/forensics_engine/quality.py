@@ -697,12 +697,16 @@ def _compute_consol_standalone_cfo_gap(
                     source_seq_id=primary.seq_id,
                 )
             )
-        elif denom > 0.0 and (abs_gap / denom) >= thresholds.consol_standalone_cfo_gap_ratio:
+        elif (
+            gap < 0.0
+            and denom > 0.0
+            and (abs_gap / denom) >= thresholds.consol_standalone_cfo_gap_ratio
+        ):
             flags.append(
                 ForensicFlag(
                     "CONSOL_STANDALONE_CFO_DIVERGENCE",
                     ForensicFlagSeverity.WATCH,
-                    f"CFO divergence {abs_gap / denom:.0%} ({gap / 1e7:+.1f} Cr)",
+                    f"Consol CFO below Standalone by {abs_gap / denom:.0%} ({gap / 1e7:+.1f} Cr)",
                     period_end=c_cfo.period_end,
                     source_seq_id=primary.seq_id,
                 )

@@ -744,3 +744,170 @@ def test_sync_midcap150_force_refresh_fetches_index_csv_once(tmp_path: Path) -> 
     payload = json.loads((out_dir / "sync_summary.json").read_text(encoding="utf-8"))
     assert payload["index_key"] == "midcap150"
     assert payload["securities_upserted"] == 1
+
+
+def test_sync_forge_metadata_index_defaults_and_nonfatal_failure(tmp_path: Path) -> None:
+    import io
+
+    forge_dir = tmp_path / "forge"
+    forge_dir.mkdir()
+    (forge_dir / "2026-10-06-seed.csv").write_text(
+        "symbol,qty,entry_price\nGROWW,1.0,100\n",
+        encoding="utf-8",
+    )
+    order: list[str] = []
+    fail_index = {"flag": False}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if req.url.path.startswith("/companies-listing/") or req.url.path.startswith(
+            "/get-quotes/"
+        ):
+            return httpx.Response(200, text="<html>ok</html>")
+        if "ind_niftymidcap150list.csv" in url:
+            order.append("index_midcap150")
+            if fail_index["flag"]:
+                return httpx.Response(503, text="down")
+            return httpx.Response(
+                200,
+                text=(
+                    "Company Name,Industry,Symbol,Series,ISIN Code\n"
+                    "Billionbrains Garage Ventures Ltd.,Financial Services,GROWW,EQ,INE0HOQ01053\n"
+                ),
+            )
+        if "ind_nifty500list.csv" in url:
+            order.append("index_nifty500")
+            return httpx.Response(
+                200,
+                text=(
+                    "Company Name,Industry,Symbol,Series,ISIN Code\n"
+                    "Billionbrains Garage Ventures Ltd.,Financial Services,GROWW,EQ,INE0HOQ01053\n"
+                ),
+            )
+        if "corporate-pledgedata" in url:
+            order.append("pledge")
+            return httpx.Response(200, json=[])
+        if "integrated-filing-results" in url:
+            return httpx.Response(200, json={"size": 50, "page": 1, "totalCount": 0, "data": []})
+        return httpx.Response(200, json={"data": []} if ("pit" in url or "sast" in url) else [])
+
+    @contextmanager
+    def make_client(c_dir: Path) -> Iterator[NseDisclosuresClient]:
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+            yield NseDisclosuresClient(
+                session=NseHttpSession(
+                    http_client=http_client,
+                    min_request_interval_seconds=0.0,
+                    max_retries=0,
+                ),
+                cache=DiskResponseCache(root=c_dir),
+            )
+
+    @contextmanager
+    def make_store(path: Path) -> Iterator[PitStore]:
+        with PitStore(path) as store:
+            yield store
+
+    # Default on --universe forge fetches midcap150 strictly BEFORE pledge:all!
+    out_def = tmp_path / "out_def"
+    rc = main(
+        [
+            "sync",
+            "--db",
+            str(tmp_path / "def.db"),
+            "--cache-dir",
+            str(tmp_path / "c1"),
+            "--out-dir",
+            str(out_def),
+            "--universe",
+            "forge",
+            "--forge-dir",
+            str(forge_dir),
+        ],
+        client_factory=make_client,
+        store_factory=make_store,
+        now_utc=_utc(2026, 12, 31, 10, 0, 0),
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+    assert rc == 0
+    assert order == ["index_midcap150", "pledge"]
+    p_def = json.loads((out_def / "sync_summary.json").read_text(encoding="utf-8"))
+    assert p_def["securities_upserted"] == 1
+
+    # Explicit --metadata-index none skips index CSV
+    order.clear()
+    rc_none = main(
+        [
+            "sync",
+            "--db",
+            str(tmp_path / "none.db"),
+            "--cache-dir",
+            str(tmp_path / "c2"),
+            "--universe",
+            "forge",
+            "--forge-dir",
+            str(forge_dir),
+            "--metadata-index",
+            "none",
+        ],
+        client_factory=make_client,
+        store_factory=make_store,
+        now_utc=_utc(2026, 12, 31, 10, 0, 0),
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+    assert rc_none == 0
+    assert order == ["pledge"]
+
+    # --universe symbols defaults to none; --metadata-index nifty500 fetches nifty500 once
+    order.clear()
+    rc_sym_n500 = main(
+        [
+            "sync",
+            "--db",
+            str(tmp_path / "sym.db"),
+            "--cache-dir",
+            str(tmp_path / "c3"),
+            "--universe",
+            "symbols",
+            "--symbols",
+            "GROWW",
+            "--metadata-index",
+            "nifty500",
+        ],
+        client_factory=make_client,
+        store_factory=make_store,
+        now_utc=_utc(2026, 12, 31, 10, 0, 0),
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+    assert rc_sym_n500 == 0
+    assert order == ["index_nifty500", "pledge"]
+
+    # Index fetch failure is non-fatal batch_warnings
+    fail_index["flag"] = True
+    out_warn = tmp_path / "out_warn"
+    rc_warn = main(
+        [
+            "sync",
+            "--db",
+            str(tmp_path / "warn.db"),
+            "--cache-dir",
+            str(tmp_path / "c4"),
+            "--out-dir",
+            str(out_warn),
+            "--universe",
+            "forge",
+            "--forge-dir",
+            str(forge_dir),
+        ],
+        client_factory=make_client,
+        store_factory=make_store,
+        now_utc=_utc(2026, 12, 31, 10, 0, 0),
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+    assert rc_warn == 0
+    p_warn = json.loads((out_warn / "sync_summary.json").read_text(encoding="utf-8"))
+    assert any("index_csv(midcap150)" in w for w in p_warn["batch_warnings"])

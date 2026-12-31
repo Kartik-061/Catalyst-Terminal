@@ -338,3 +338,78 @@ def test_client_skip_xbrl_seq_ids_avoids_download_and_parse(tmp_path: Path) -> N
         assert len(batch.filings) == 1
         assert batch.parsed_xbrl_by_seq_id == {}
         assert xbrl_url not in fetched
+
+
+def test_client_isolates_malformed_and_timed_out_xbrl_per_filing(
+    tmp_path: Path,
+    nse_fixtures_dir: Path,
+) -> None:
+    good_xml = (nse_fixtures_dir / "coforge_q2fy27.xml").read_bytes()
+    bad_url = "https://nsearchives.nseindia.in/corporate/xbrl/INTEGRATED_FILING_BAD_1_WEB.xml"
+    timeout_url = "https://nsearchives.nseindia.in/corporate/xbrl/INTEGRATED_FILING_TO_2_WEB.xml"
+    good_url = "https://nsearchives.nseindia.in/corporate/xbrl/INTEGRATED_FILING_GOOD_3_WEB.xml"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if req.url.path.startswith("/companies-listing/"):
+            return httpx.Response(200, text="<html>ok</html>")
+        if "/api/integrated-filing-results" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "size": 50,
+                    "page": 1,
+                    "totalCount": 3,
+                    "data": [
+                        {
+                            "seq_Id": "BAD1",
+                            "symbol": "MIXCO",
+                            "type": "Integrated Filing- Financials",
+                            "type_Sub": "Original",
+                            "consolidated": "Consolidated",
+                            "broadcast_Date": "23-Oct-2026 21:31:28",
+                            "xbrl": bad_url,
+                        },
+                        {
+                            "seq_Id": "TO2",
+                            "symbol": "MIXCO",
+                            "type": "Integrated Filing- Financials",
+                            "type_Sub": "Original",
+                            "consolidated": "Consolidated",
+                            "broadcast_Date": "23-Oct-2026 21:32:28",
+                            "xbrl": timeout_url,
+                        },
+                        {
+                            "seq_Id": "GOOD3",
+                            "symbol": "MIXCO",
+                            "type": "Integrated Filing- Financials",
+                            "type_Sub": "Original",
+                            "consolidated": "Consolidated",
+                            "broadcast_Date": "23-Oct-2026 21:33:28",
+                            "xbrl": good_url,
+                        },
+                    ],
+                },
+            )
+        if url == bad_url:
+            return httpx.Response(200, content=b"<xbrl><unclosed")
+        if url == timeout_url:
+            raise httpx.ReadTimeout("timed out", request=req)
+        if url == good_url:
+            return httpx.Response(200, content=good_xml)
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = NseDisclosuresClient(
+            session=NseHttpSession(
+                http_client=http_client,
+                min_request_interval_seconds=0.0,
+                max_retries=0,
+            ),
+            cache=DiskResponseCache(root=tmp_path / "cache"),
+        )
+        batch = client.fetch_integrated_filings("MIXCO")
+        assert len(batch.filings) == 3
+        assert list(batch.parsed_xbrl_by_seq_id.keys()) == ["GOOD3"]
+        assert any("xbrl(BAD1): ExternalPayloadError" in w for w in batch.warnings)
+        assert any("xbrl(TO2): NseFetchError" in w for w in batch.warnings)

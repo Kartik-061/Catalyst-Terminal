@@ -17,10 +17,12 @@ from catalyst_terminal.nse_client.contracts import (
     BoardMeetingRecord,
     CorporateActionRecord,
     EventCalendarRecord,
+    ExternalPayloadError,
     FilingMetadata,
     FinancialStatusRecord,
     IndexConstituentRecord,
     IntegratedFilingsBatch,
+    NseFetchError,
     ParsedXbrlFiling,
     PitInsiderRecord,
     PledgeRecord,
@@ -130,18 +132,19 @@ class NseDisclosuresClient:
         cached = self.cache.get_xbrl(seq_id=filing.seq_id, xbrl_url=filing.xbrl_url)
         if cached is not None:
             xml_bytes, _sha = cached
-        else:
-            xml_bytes = self.session.fetch_xbrl_bytes(
-                filing.xbrl_url,
-                referer=_REF_FILINGS,
-                warmup_url=_REF_FILINGS,
-            )
-            self.cache.put_xbrl(
-                seq_id=filing.seq_id,
-                xbrl_url=filing.xbrl_url,
-                content=xml_bytes,
-            )
-        return parse_xbrl_filing(xml_bytes, source_url=filing.xbrl_url)
+            return parse_xbrl_filing(xml_bytes, source_url=filing.xbrl_url)
+        xml_bytes = self.session.fetch_xbrl_bytes(
+            filing.xbrl_url,
+            referer=_REF_FILINGS,
+            warmup_url=_REF_FILINGS,
+        )
+        parsed = parse_xbrl_filing(xml_bytes, source_url=filing.xbrl_url)
+        self.cache.put_xbrl(
+            seq_id=filing.seq_id,
+            xbrl_url=filing.xbrl_url,
+            content=xml_bytes,
+        )
+        return parsed
 
     def fetch_integrated_filings(
         self,
@@ -199,7 +202,11 @@ class NseDisclosuresClient:
                     continue
                 if filing.xbrl_url is None:
                     continue
-                parsed = self._fetch_and_parse_xbrl(filing)
+                try:
+                    parsed = self._fetch_and_parse_xbrl(filing)
+                except (ExternalPayloadError, NseFetchError) as exc:
+                    warnings.append(f"xbrl({filing.seq_id}): {type(exc).__name__}: {exc}")
+                    continue
                 if parsed is not None:
                     parsed_xbrl[filing.seq_id] = parsed
 

@@ -145,3 +145,16 @@ Capability Map Ref: [spec/capability-map.md](../spec/capability-map.md) (`report
 - [x] Task M6-1: TDD `reporter_cli/io_safety.py` and `reporter_cli/renderers.py`.
 - [x] Task M6-2: TDD `reporter_cli/cli.py`, `__main__.py`, and docstring-only `__init__.py` (incl. `runpy -W error::RuntimeWarning` subprocess check + AST ban on `_conn`/`sqlite3`/`mcp`/`bigdata`/`openai`/`anthropic`).
 - [x] Checkpoint: `ruff`, `mypy --strict`, `floor_guard.py`, `python -W error::RuntimeWarning -m catalyst_terminal.reporter_cli --help`, `pytest --cov-branch` (`>= 80%` diff, baseline `>= 90.25%` preserved, `<= 30s`).
+
+
+---
+
+# V1.1 Live-Hardening Plan
+
+Source spec: [spec/SPEC-v1_1-live-hardening.md](../spec/SPEC-v1_1-live-hardening.md)
+
+## Tasks
+- [x] Task V1.1-1: TDD `nse_client/session.py` (`_warm_origin` wraps `httpx.HTTPError` → `NseFetchError`) and `nse_client/client.py` (per-filing `try/except (ExternalPayloadError, NseFetchError)` leaves valid XBRLs intact and failed `seq_id` unarchived for retry).
+- [x] Task V1.1-2: TDD `forensics_engine/events.py` (authority + enforcement `REGULATORY_OR_TAX_NOTICE` + 6-token boilerplate exclusion), `forensics_engine/quality.py` (directional `CONSOL_STANDALONE_CFO_DIVERGENCE` keeping opposite-sign `RISK` and restricting same-sign `WATCH` to `gap < 0`), and `forensics_engine/scorer.py` (`INFO: NO_NSE_FILINGS_AVAILABLE` when `not snapshot.filings`; `ForensicsThresholds` untouched).
+- [x] Task V1.1-3: TDD `reporter_cli/cli.py` (`--metadata-index {none,midcap150,nifty500}`, defaulting `midcap150` on `--universe forge` / `none` on `--universe symbols`, single fetch before `sync_cohort` bulk pledges, non-fatal `batch_warnings` on index fetch error).
+- [x] Checkpoint: `ruff`, `mypy --strict`, `floor_guard.py`, `runpy -W error::RuntimeWarning`, `pytest --cov-branch` (`>= 90.30%` within tolerance), commit on `main`, re-run live Forge-30 `sync` + `overlay` + `triage`.

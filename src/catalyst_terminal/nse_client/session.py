@@ -142,12 +142,15 @@ class NseHttpSession:
             if not force and origin in self._warmed_origins:
                 return
         self._pace()
-        resp = client.get(
-            warmup_url,
-            headers=dict(HTML_WARMUP_HEADERS),
-            timeout=self.timeout_seconds,
-            follow_redirects=True,
-        )
+        try:
+            resp = client.get(
+                warmup_url,
+                headers=dict(HTML_WARMUP_HEADERS),
+                timeout=self.timeout_seconds,
+                follow_redirects=True,
+            )
+        except httpx.HTTPError as exc:
+            raise NseFetchError(f"Warmup request failed for {warmup_url}: {exc}") from exc
         if resp.status_code < 400:
             with self._lock:
                 self._warmed_origins.add(origin)

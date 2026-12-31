@@ -143,6 +143,11 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("midcap150", "nifty500", "forge", "symbols"),
         default="midcap150",
     )
+    p_sync.add_argument(
+        "--metadata-index",
+        choices=("none", "midcap150", "nifty500"),
+        default=None,
+    )
     p_sync.add_argument("--symbols", default=None)
     p_sync.add_argument("--forge-dir", default=None)
     p_sync.add_argument("--rotation-csv", default=None)
@@ -209,6 +214,7 @@ def _run_sync(
 
     universe = str(args.universe)
     index_key: str | None = None
+    metadata_index: str | None = None
     explicit_syms: tuple[str, ...] = ()
     if universe in {"midcap150", "nifty500"}:
         index_key = universe
@@ -222,8 +228,16 @@ def _run_sync(
             else None
         )
         explicit_syms = load_forge_active_holdings(forge_dir, rotation_csv=rot_csv).symbols
+        raw_meta = args.metadata_index
+        metadata_index = (
+            "midcap150"
+            if raw_meta is None
+            else (None if raw_meta == "none" else str(raw_meta))
+        )
     else:
         explicit_syms = _parse_symbols_arg(args.symbols)
+        raw_meta = args.metadata_index
+        metadata_index = None if raw_meta in (None, "none") else str(raw_meta)
 
     with client_factory(cache_dir) as client, store_factory(db_path) as store:
         syms = explicit_syms
@@ -240,7 +254,7 @@ def _run_sync(
             client=client,
             store=store,
             now_utc=ts_utc,
-            index_key=None,
+            index_key=metadata_index if index_key is None else None,
             include_governance=bool(args.include_governance),
             include_legacy=bool(args.include_legacy),
             force_refresh=bool(args.force_refresh),

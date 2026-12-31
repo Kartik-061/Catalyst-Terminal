@@ -282,3 +282,18 @@ def test_session_close_does_not_close_injected_client() -> None:
         assert injected.is_closed is False
     finally:
         injected.close()
+
+
+def test_session_warm_origin_wraps_connect_error_as_nse_fetch_error() -> None:
+    def failing_handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("dns down", request=req)
+
+    with httpx.Client(transport=httpx.MockTransport(failing_handler)) as http_client:
+        sess = NseHttpSession(
+            http_client=http_client,
+            min_request_interval_seconds=0.0,
+            max_retries=0,
+            warm_cookies=True,
+        )
+        with pytest.raises(NseFetchError, match="Warmup request failed"):
+            sess.get_text("https://www.nseindia.com/api/corporate-pledgedata")
