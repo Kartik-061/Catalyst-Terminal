@@ -222,4 +222,4 @@
 - [x] V1.1 live Forge-30 `sync` + `overlay` + `triage` completed (`d92a560`, `OK=29 PARTIAL=1 SYNC_ERROR=0`)
 - [x] `ruff`, `mypy --strict`, `floor_guard.py`, `runpy -W error::RuntimeWarning`, `pytest --cov-branch`
 - [x] Commit V1.2 on `main` (zero `data/` staged)
-- [ ] Re-run `catalyst ablation` at `₹10L` & `₹1 Cr` and report speedup + clean Event Study buckets
+- [x] Re-run `catalyst ablation` at `₹10L` & `₹1 Cr` and report speedup + clean Event Study buckets

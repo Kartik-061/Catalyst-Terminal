@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "catalyst-terminal"
 version = "0.1.0"
 description = "Catalyst-Terminal: read-only Indian equity Point-in-Time filing forensics, earnings-quality analytics, and event-risk alerting"
-readme = "GEMINI.md"
+readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "defusedxml>=0.7.1",
