@@ -1,0 +1,30 @@
+{
+  "comNameList": [
+    "Coforge Limited"
+  ],
+  "data": [
+    {
+      "broadcastDt": "31-Dec-2026 16:30:52",
+      "comName": "Coforge Limited",
+      "compBroadcastDate": "27-05-2019",
+      "disclosureFromDate": null,
+      "disclosureToDate": null,
+      "nbfcNonPromoShare": "0",
+      "nbfcPromoShare": "0",
+      "noOfPledgeShare": "0",
+      "noOfSecPledgeShare": "2738.835",
+      "numSharesPledged": "15658539",
+      "percPromoterHolding": "     0.00",
+      "percPromoterShares": null,
+      "percSharesPledged": "3.54",
+      "percTotShares": "     0.00",
+      "sharesCollateral": "0",
+      "shp": "30-Sep-2026",
+      "totDematShares": "442879082",
+      "totIssuedShares": "443038622",
+      "totPromoterHolding": "0",
+      "totPromoterShares": "0",
+      "totPublicHolding": "443038622"
+    }
+  ]
+}

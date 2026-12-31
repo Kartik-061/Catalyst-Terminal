@@ -1,0 +1,23 @@
+[
+  {
+    "symbol": "HEGAM",
+    "company": "HEG Advanced Materials Limited",
+    "purpose": "Financial Results",
+    "bm_desc": "To consider and approve the financial results for the period ended September 30, 2026",
+    "date": "01-Jan-2027"
+  },
+  {
+    "symbol": "STYLEBAAZA",
+    "company": "Baazar Style Retail Limited",
+    "purpose": "Stock Split/Fund Raising",
+    "bm_desc": "To consider stock split of equity shares and Fund Raising",
+    "date": "01-Jan-2027"
+  },
+  {
+    "symbol": "TFL",
+    "company": "Transwarranty Finance Limited",
+    "purpose": "Fund Raising",
+    "bm_desc": "To consider Fund Raising through the issuance of Non Convertible Debentures",
+    "date": "01-Jan-2027"
+  }
+]

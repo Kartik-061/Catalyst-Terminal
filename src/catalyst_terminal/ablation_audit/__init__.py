@@ -1,0 +1,87 @@
+"""Public boundary exports for catalyst_terminal.ablation_audit."""
+
+from __future__ import annotations
+
+from catalyst_terminal.ablation_audit.contracts import (
+    DEFAULT_STRESS_MULTIPLIERS,
+    HYPOTHESIS_SPEC_VERSION,
+    PREREGISTERED_N_HYPOTHESES,
+    SHORT_WINDOW_MIN_DAYS,
+    AblationAuditReport,
+    AblationError,
+    AblationValidationError,
+    BenchmarkBar,
+    BenchmarkSeries,
+    BenchmarkSeriesType,
+    BootstrapTestResult,
+    DataIntegrityReport,
+    EventHorizonSummary,
+    EventStudyObservation,
+    EventStudyResult,
+    ExecutionFrictionConfig,
+    HypothesisId,
+    HypothesisResult,
+    HypothesisVerdict,
+    OhlcvBar,
+    PerformanceMetrics,
+    PortfolioDayPoint,
+    QuarantinedSymbol,
+    SplitCheckResult,
+    StressScenarioResult,
+    VerdictTag,
+)
+from catalyst_terminal.ablation_audit.ohlcv import (
+    load_benchmark_csv,
+    load_ohlcv_csv,
+    load_ohlcv_directory,
+    validate_split_continuity,
+)
+from catalyst_terminal.ablation_audit.portfolio import (
+    DeferredEntry,
+    RebalancePlan,
+    simulate_portfolio_stress,
+)
+from catalyst_terminal.ablation_audit.runner import (
+    format_ablation_json,
+    run_preregistered_ablation,
+)
+from catalyst_terminal.ablation_audit.statistics import circular_block_bootstrap_test
+
+__all__ = [
+    "DEFAULT_STRESS_MULTIPLIERS",
+    "HYPOTHESIS_SPEC_VERSION",
+    "PREREGISTERED_N_HYPOTHESES",
+    "SHORT_WINDOW_MIN_DAYS",
+    "AblationAuditReport",
+    "AblationError",
+    "AblationValidationError",
+    "BenchmarkBar",
+    "BenchmarkSeries",
+    "BenchmarkSeriesType",
+    "BootstrapTestResult",
+    "DataIntegrityReport",
+    "DeferredEntry",
+    "EventHorizonSummary",
+    "EventStudyObservation",
+    "EventStudyResult",
+    "ExecutionFrictionConfig",
+    "HypothesisId",
+    "HypothesisResult",
+    "HypothesisVerdict",
+    "OhlcvBar",
+    "PerformanceMetrics",
+    "PortfolioDayPoint",
+    "QuarantinedSymbol",
+    "RebalancePlan",
+    "SplitCheckResult",
+    "StressScenarioResult",
+    "VerdictTag",
+    "circular_block_bootstrap_test",
+    "format_ablation_json",
+    "load_benchmark_csv",
+    "load_ohlcv_csv",
+    "load_ohlcv_directory",
+    "run_preregistered_ablation",
+    "simulate_portfolio_stress",
+    "validate_split_continuity",
+]
