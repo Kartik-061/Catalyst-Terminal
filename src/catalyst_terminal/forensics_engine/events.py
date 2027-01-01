@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Sequence
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 
 from catalyst_terminal.forensics_engine.contracts import (
     DEFAULT_COST_MODEL,
@@ -23,35 +23,59 @@ from catalyst_terminal.pit_store.queries import AsOfSnapshot
 NSE_CLOSE_IST = time(15, 30, 0)
 
 _REG_AUTH = (
-    r"(?:sebi|rbi|income\s+tax|\bit\b|gst|enforcement\s+directorate|\bed\b|"
-    r"cbi|sfio|customs|tax\s+authorit\w*|tribunal)"
+    r"(?:sebi|rbi|income\s+tax|\bi\.t\.\b|"
+    r"\bit\s+(?:act|dept|department|notice|order|raid|search|survey|authorit\w*)\b|"
+    r"gst|enforcement\s+directorate|\bed\b|cbi|sfio|customs|tax\s+authorit\w*|tribunal)"
 )
 _REG_ACT = (
     r"(?:show[\s-]+cause|\bscn\b|adjudicat\w*|penalt\w*|\bfine\b|\bfined\b|"
-    r"search\s+and\s+seizure|\bed\s+search\b|\braid\w*\b|investigat\w*|"
+    r"search\s+and\s+seizure|\bed\s+search\b|\braid\w*\b|\bsearch\b|investigat\w*|"
     r"demand\s+order|prosecut\w*|freez\w*|restrain\w*)"
+)
+_REG_EXPLICIT_ENF_RE = re.compile(
+    r"(?:show[\s-]+cause|\bscn\b|adjudicat\w*|penalt\w*|\bfine[d]?\b|"
+    r"demand\s+order|prosecut\w*|restrain\w*|freez\w*|search\s+and\s+seizure|\braid\w*\b)",
+    re.IGNORECASE,
+)
+_REG_NEGATION_RE = re.compile(r"\bno\s+(?:fine|penalty)\b", re.IGNORECASE)
+_REG_HARD_ACT_RE = re.compile(
+    r"(?:show[\s-]+cause|\bscn\b|adjudicat\w*|demand\s+order|prosecut\w*|"
+    r"search\s+and\s+seizure|\braid\w*\b|investigat\w*)",
+    re.IGNORECASE,
 )
 _REG_BOILERPLATE_RE = re.compile(
     r"(?:trading\s+window|depositories\s+and\s+participants|not\s+debarred|"
     r"reconstitution|regulation\s+74\s*\(5\)|takeover\s+regulations)",
     re.IGNORECASE,
 )
+_DEFAULT_NEG_RE = re.compile(r"\bno\s+default\b", re.IGNORECASE)
+_DOWNGRADE_NEG_RE = re.compile(r"\bno\s+downgrad\w*", re.IGNORECASE)
 
 _ANNOUNCEMENT_RULES: tuple[tuple[str, ForensicFlagSeverity, re.Pattern[str]], ...] = (
     (
         "AUDITOR_RESIGNATION",
         ForensicFlagSeverity.RISK,
-        re.compile(r"\bauditor\b.*\bresign|\bresignation\b.*\bauditor", re.IGNORECASE),
+        re.compile(
+            r"\b(?:statutory\s+)?auditor\b.{0,40}\bresign|"
+            r"\bresignation\s+of\s+(?:the\s+)?(?:statutory\s+)?auditor\b",
+            re.IGNORECASE | re.DOTALL,
+        ),
     ),
     (
         "CREDIT_RATING_DOWNGRADE",
         ForensicFlagSeverity.RISK,
-        re.compile(r"\brating\b.*\bdowngrad|\bdowngrad\w*\b.*\brating", re.IGNORECASE),
+        re.compile(
+            r"\brating\b.{0,80}\bdowngrad|\bdowngrad\w*\b.{0,80}\brating",
+            re.IGNORECASE | re.DOTALL,
+        ),
     ),
     (
         "DEFAULT_OR_DEBT_STRESS",
         ForensicFlagSeverity.RISK,
-        re.compile(r"\bdefault\b.*\b(loan|debt|interest|principal|npa)\b", re.IGNORECASE),
+        re.compile(
+            r"\bdefault\b.{0,80}\b(loan|debt|interest|principal|npa)\b",
+            re.IGNORECASE | re.DOTALL,
+        ),
     ),
     (
         "REGULATORY_OR_TAX_NOTICE",
@@ -59,7 +83,7 @@ _ANNOUNCEMENT_RULES: tuple[tuple[str, ForensicFlagSeverity, re.Pattern[str]], ..
         re.compile(
             rf"\b(?:{_REG_AUTH})\b.{{0,120}}\b(?:{_REG_ACT})\b|"
             rf"\b(?:{_REG_ACT})\b.{{0,120}}\b(?:{_REG_AUTH})\b",
-            re.IGNORECASE,
+            re.IGNORECASE | re.DOTALL,
         ),
     ),
     (
@@ -84,7 +108,8 @@ def evaluate_events(
         for bm in snapshot.board_meetings
         if bm.meeting_date is not None
         and bm.meeting_date >= as_of_ist_date
-        and (bm.announced_ts_utc is None or bm.announced_ts_utc <= snapshot.as_of_utc)
+        and bm.announced_ts_utc is not None
+        and bm.announced_ts_utc <= snapshot.as_of_utc
     )
     if upcoming_dates:
         nearest = upcoming_dates[0]
@@ -118,8 +143,17 @@ def evaluate_events(
         for code, severity, pattern in _ANNOUNCEMENT_RULES:
             if code in seen_codes:
                 continue
-            if code == "REGULATORY_OR_TAX_NOTICE" and _REG_BOILERPLATE_RE.search(haystack):
+            if code == "DEFAULT_OR_DEBT_STRESS" and _DEFAULT_NEG_RE.search(haystack):
                 continue
+            if code == "CREDIT_RATING_DOWNGRADE" and _DOWNGRADE_NEG_RE.search(haystack):
+                continue
+            if code == "REGULATORY_OR_TAX_NOTICE":
+                if _REG_BOILERPLATE_RE.search(haystack) and not _REG_EXPLICIT_ENF_RE.search(
+                    haystack
+                ):
+                    continue
+                if _REG_NEGATION_RE.search(haystack) and not _REG_HARD_ACT_RE.search(haystack):
+                    continue
             if pattern.search(haystack):
                 seen_codes.add(code)
                 flags.append(
@@ -146,7 +180,8 @@ def align_filing_to_nse_bars(
     if not sessions:
         raise ForensicsValidationError("trading_calendar must contain at least one trading session")
 
-    ist_dt = effective_available_at_utc.astimezone(IST)
+    utc_dt = effective_available_at_utc.astimezone(UTC)
+    ist_dt = utc_dt.astimezone(IST)
     ist_date = ist_dt.date()
     session_set = set(sessions)
 
@@ -159,7 +194,7 @@ def align_filing_to_nse_bars(
 
     if ist_date in session_set and ist_dt.time() < NSE_CLOSE_IST:
         return BarAlignment(
-            effective_available_at_utc=effective_available_at_utc,
+            effective_available_at_utc=utc_dt,
             effective_available_at_ist=ist_dt,
             is_after_market_close=False,
             event_reaction_date=ist_date,
@@ -168,7 +203,7 @@ def align_filing_to_nse_bars(
         )
 
     return BarAlignment(
-        effective_available_at_utc=effective_available_at_utc,
+        effective_available_at_utc=utc_dt,
         effective_available_at_ist=ist_dt,
         is_after_market_close=True,
         event_reaction_date=next_session,
@@ -185,9 +220,13 @@ def estimate_net_equity_pnl(
     cost_model: CostModel = DEFAULT_COST_MODEL,
 ) -> NetPnlEstimate:
     """Compute conservative net Indian delivery PnL (never emits negative-tax rebates)."""
+    if not isinstance(is_ltcg, bool):
+        raise ForensicsValidationError(f"is_ltcg must be bool, got {is_ltcg!r}")
     if (
         isinstance(buy_notional_inr, bool)
         or isinstance(sell_notional_inr, bool)
+        or not isinstance(buy_notional_inr, (int, float))
+        or not isinstance(sell_notional_inr, (int, float))
         or not math.isfinite(buy_notional_inr)
         or not math.isfinite(sell_notional_inr)
         or buy_notional_inr <= 0.0

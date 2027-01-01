@@ -13,6 +13,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from catalyst_terminal.nse_client.contracts import (
+    MAX_TEXT_BYTES,
     MAX_XBRL_BYTES,
     NseFetchError,
     NseValidationError,
@@ -65,6 +66,7 @@ class NseHttpSession:
         min_request_interval_seconds: float = 0.35,
         max_retries: int = 2,
         max_xbrl_bytes: int = MAX_XBRL_BYTES,
+        max_text_bytes: int = MAX_TEXT_BYTES,
         warm_cookies: bool = True,
         http_client: httpx.Client | None = None,
         clock_fn: Callable[[], float] | None = None,
@@ -79,9 +81,12 @@ class NseHttpSession:
             raise NseValidationError(f"max_retries must be >= 0, got {max_retries!r}")
         if isinstance(max_xbrl_bytes, bool) or max_xbrl_bytes <= 0:
             raise NseValidationError(f"max_xbrl_bytes must be > 0, got {max_xbrl_bytes!r}")
+        if isinstance(max_text_bytes, bool) or max_text_bytes <= 0:
+            raise NseValidationError(f"max_text_bytes must be > 0, got {max_text_bytes!r}")
 
         self.max_retries = max_retries
         self.max_xbrl_bytes = max_xbrl_bytes
+        self.max_text_bytes = max_text_bytes
         self._warm_cookies_default = warm_cookies
         self._http_client = http_client
         self._owned_client: httpx.Client | None = None
@@ -169,7 +174,26 @@ class NseHttpSession:
     def _backoff_seconds(self, attempt_index: int) -> float:
         return 0.5 * (3.0**attempt_index)
 
-    def _execute_get(
+    def _read_bounded_bytes(self, resp: httpx.Response, *, max_bytes: int, label: str) -> bytes:
+        content_length = resp.headers.get("Content-Length")
+        content_encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
+        if content_length is not None and content_encoding in {"", "identity"}:
+            try:
+                declared = int(content_length)
+            except ValueError:
+                declared = -1
+            if declared > max_bytes:
+                raise NseFetchError(f"{label} Content-Length {declared} exceeds {max_bytes} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in resp.iter_bytes():
+            total += len(chunk)
+            if total > max_bytes:
+                raise NseFetchError(f"{label} payload size exceeds {max_bytes} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    def _execute_get_streamed(
         self,
         client: httpx.Client,
         url: str,
@@ -178,7 +202,9 @@ class NseHttpSession:
         warmup_url: str,
         warm_cookies: bool,
         follow_redirects: bool,
-    ) -> httpx.Response:
+        max_bytes: int,
+        label: str,
+    ) -> tuple[int, httpx.Headers, bytes, str]:
         headers = dict(BROWSER_HEADERS)
         if referer is not None:
             headers["Referer"] = referer
@@ -187,17 +213,30 @@ class NseHttpSession:
 
         rewarmed_on_403 = False
         backoff_attempt = 0
-        last_status: int | None = None
 
         while True:
             self._pace()
             try:
-                resp = client.get(
+                with client.stream(
+                    "GET",
                     url,
                     headers=headers,
                     timeout=self.timeout_seconds,
                     follow_redirects=follow_redirects,
-                )
+                ) as resp:
+                    status = resp.status_code
+                    if status == 403 and warm_cookies and not rewarmed_on_403:
+                        rewarmed_on_403 = True
+                        should_retry = "rewarm"
+                    elif status in {429, 500, 502, 503, 504}:
+                        should_retry = "backoff"
+                    elif status >= 400:
+                        raise NseFetchError(f"HTTP {status} from {url}")
+                    elif status in {301, 302, 303, 307, 308}:
+                        return status, resp.headers, b"", resp.encoding or "utf-8"
+                    else:
+                        body = self._read_bounded_bytes(resp, max_bytes=max_bytes, label=label)
+                        return status, resp.headers, body, resp.encoding or "utf-8"
             except httpx.HTTPError as exc:
                 if backoff_attempt >= self.max_retries:
                     raise NseFetchError(f"HTTP request failed for {url}: {exc}") from exc
@@ -205,25 +244,15 @@ class NseHttpSession:
                 backoff_attempt += 1
                 continue
 
-            if resp.status_code == 403 and warm_cookies and not rewarmed_on_403:
-                rewarmed_on_403 = True
+            if should_retry == "rewarm":
                 self._warm_origin(client, warmup_url, force=True)
                 continue
-
-            if resp.status_code in {429, 500, 502, 503, 504}:
-                last_status = resp.status_code
-                if backoff_attempt >= self.max_retries:
-                    raise NseFetchError(
-                        f"HTTP {last_status} from {url} after {self.max_retries} retry/retries"
-                    )
-                self._sleep_fn(self._backoff_seconds(backoff_attempt))
-                backoff_attempt += 1
-                continue
-
-            if resp.status_code >= 400:
-                raise NseFetchError(f"HTTP {resp.status_code} from {url}")
-
-            return resp
+            if backoff_attempt >= self.max_retries:
+                raise NseFetchError(
+                    f"HTTP {status} from {url} after {self.max_retries} retry/retries"
+                )
+            self._sleep_fn(self._backoff_seconds(backoff_attempt))
+            backoff_attempt += 1
 
     def get_text(
         self,
@@ -233,20 +262,22 @@ class NseHttpSession:
         warmup_url: str | None = None,
         warm_cookies: bool | None = None,
     ) -> str:
-        """Fetch UTF-8 response text using pooled cookie warmup, pacing, and backoff."""
+        """Fetch bounded UTF-8 response text using pooled cookie warmup, pacing, and backoff."""
         resolved_warmup = warmup_url or NSE_DEFAULT_WARMUP_URL
         should_warm = self._warm_cookies_default if warm_cookies is None else warm_cookies
 
         client = self._acquire_client()
-        resp = self._execute_get(
+        _status, _headers, body, encoding = self._execute_get_streamed(
             client,
             url,
             referer=referer,
             warmup_url=resolved_warmup,
             warm_cookies=should_warm,
             follow_redirects=True,
+            max_bytes=self.max_text_bytes,
+            label="Text",
         )
-        return resp.text
+        return body.decode(encoding, errors="replace")
 
     def _fetch_validated_archive(
         self,
@@ -259,35 +290,22 @@ class NseHttpSession:
     ) -> bytes:
         current_url = validate_nsearchives_url(start_url)
         for _hop in range(_MAX_REDIRECT_HOPS + 1):
-            resp = self._execute_get(
+            status, headers, body, _encoding = self._execute_get_streamed(
                 client,
                 current_url,
                 referer=referer,
                 warmup_url=warmup_url,
                 warm_cookies=warm_cookies,
                 follow_redirects=False,
+                max_bytes=self.max_xbrl_bytes,
+                label="XBRL",
             )
-            if resp.status_code in {301, 302, 303, 307, 308}:
-                location = resp.headers.get("Location")
+            if status in {301, 302, 303, 307, 308}:
+                location = headers.get("Location")
                 if not location:
                     raise NseFetchError(f"Redirect without Location header from {current_url}")
                 current_url = validate_nsearchives_url(urljoin(current_url, location))
                 continue
-            content_length = resp.headers.get("Content-Length")
-            if content_length is not None:
-                try:
-                    declared = int(content_length)
-                except ValueError:
-                    declared = 0
-                if declared > self.max_xbrl_bytes:
-                    raise NseFetchError(
-                        f"XBRL Content-Length {declared} exceeds {self.max_xbrl_bytes} bytes"
-                    )
-            body = resp.content
-            if len(body) > self.max_xbrl_bytes:
-                raise NseFetchError(
-                    f"XBRL payload size {len(body)} exceeds {self.max_xbrl_bytes} bytes"
-                )
             return body
         raise NseFetchError(f"Exceeded {_MAX_REDIRECT_HOPS} redirects fetching {start_url}")
 

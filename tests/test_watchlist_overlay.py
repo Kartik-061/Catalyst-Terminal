@@ -644,3 +644,171 @@ def test_sync_cohort_rotates_session_periodically_without_closing_injected(
             # Initial warmup (before batch pledge) + resets before S3 (idx=2) and S5 (idx=4) => 3!
             assert len(warmups) == 3
             assert http_client.is_closed is False
+
+
+def test_v1_3_forge_loader_oversell_bom_header_spaces_and_junction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec = tmp_path / "records"
+    rec.mkdir()
+    # UTF-8 BOM + spaces in header + comment
+    (rec / "2026-10-06-seed.csv").write_text(
+        "\ufeff# Forge seed\nsymbol, qty, entry_price\nAAA, 1.0, 100\n",
+        encoding="utf-8",
+    )
+    (rec / "2026-10-10-rotation.csv").write_text(
+        "date,symbol,side,qty,price\n2026-10-10,AAA,SELL,100.0,100\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(OverlayValidationError, match="oversells"):
+        load_forge_active_holdings(rec)
+
+    # Junction check
+    rec_ok = tmp_path / "rec_ok"
+    rec_ok.mkdir()
+    orig_is_junction = Path.is_junction
+
+    def fake_is_junction(self: Path) -> bool:
+        if self == rec_ok:
+            return True
+        return orig_is_junction(self)
+
+    monkeypatch.setattr(Path, "is_junction", fake_is_junction)
+    with pytest.raises(OverlayValidationError, match=r"symlink|junction"):
+        load_forge_active_holdings(rec_ok)
+
+
+def test_v1_3_overlay_prefers_newer_standalone_and_sync_isolates_sqlite_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    from catalyst_terminal.nse_client.contracts import (
+        AvailabilitySource,
+        ConsolidationScope,
+        FilingMetadata,
+        FilingRevisionType,
+        IntegratedFilingsBatch,
+    )
+    from catalyst_terminal.watchlist_overlay.overlay import format_triage_markdown
+
+    consol_old = FilingMetadata(
+        seq_id="c1",
+        symbol="FRESH",
+        company_name="Fresh Co",
+        filing_category="financials",
+        revision_type=FilingRevisionType.ORIGINAL,
+        consolidation_scope=ConsolidationScope.CONSOLIDATED,
+        period_end=date(2026, 6, 30),
+        audited=False,
+        broadcast_ts_utc=_utc(2026, 8, 1, 10, 0, 0),
+        revised_ts_utc=None,
+        creation_ts_utc=None,
+        effective_available_at_utc=_utc(2026, 8, 1, 10, 0, 0),
+        availability_source=AvailabilitySource.BROADCAST,
+        xbrl_url=None,
+        pdf_url=None,
+        revision_remark=None,
+        is_legacy=False,
+    )
+    sa_new = FilingMetadata(
+        seq_id="s1",
+        symbol="FRESH",
+        company_name="Fresh Co",
+        filing_category="financials",
+        revision_type=FilingRevisionType.ORIGINAL,
+        consolidation_scope=ConsolidationScope.STANDALONE,
+        period_end=date(2026, 9, 30),
+        audited=False,
+        broadcast_ts_utc=_utc(2026, 11, 1, 10, 0, 0),
+        revised_ts_utc=None,
+        creation_ts_utc=None,
+        effective_available_at_utc=_utc(2026, 11, 1, 10, 0, 0),
+        availability_source=AvailabilitySource.BROADCAST,
+        xbrl_url=None,
+        pdf_url=None,
+        revision_remark=None,
+        is_legacy=False,
+    )
+    with PitStore(":memory:") as store:
+        store.ingest_integrated_batch(
+            IntegratedFilingsBatch("FRESH", (consol_old, sa_new), {}, (), 0, (), False),
+            ingested_at_utc=_utc(2026, 12, 31, 10, 0, 0),
+        )
+        rep = build_cohort_overlay(
+            ("FRESH",),
+            store=store,
+            as_of_utc=_utc(2026, 12, 31, 12, 0, 0),
+            cohort_name="fresh-test",
+        )
+        assert rep.rows[0].report.primary_period_end == date(2026, 9, 30)
+        assert rep.rows[0].report.consolidation_scope_used == "STANDALONE_NEWER_THAN_CONSOL"
+
+    # Markdown backslash-pipe escape + C1 stripping
+    manifest = TriageManifest(
+        cohort_name="A\\|B\x85C",
+        as_of_utc=_utc(2026, 12, 31, 10, 0, 0),
+        total_scanned=1,
+        items=(
+            TriageItem("SYM", "Co", "INE1", "INDAS", ("R\\|1",), (), None, ("bigdata-risk",)),
+        ),
+    )
+    md = format_triage_markdown(manifest)
+    assert r"A\\\|B C" in md
+    assert r"R\\\|1" in md
+    assert "\x85" not in md
+
+    # sqlite3.Error during single symbol sync yields SYNC_ERROR instead of aborting cohort
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if req.url.path.startswith("/companies-listing/") or req.url.path.startswith(
+            "/get-quotes/"
+        ):
+            return httpx.Response(200, text="<html>ok</html>")
+        if "integrated-filing-results" in url:
+            return httpx.Response(200, json={"size": 50, "page": 1, "totalCount": 0, "data": []})
+        if "functionName=getSymbolData" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "equityResponse": [
+                        {
+                            "metaData": {
+                                "symbol": "GOOD",
+                                "companyName": "Good Co",
+                                "isinCode": "INE000A01001",
+                                "closePrice": 100.0,
+                            },
+                            "lastUpdateTime": "31-Dec-2026 15:30:00",
+                        }
+                    ]
+                },
+            )
+        if "pledge" in url or "pit" in url or "sast" in url:
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(200, json=[])
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = NseDisclosuresClient(
+            session=NseHttpSession(http_client=http_client, min_request_interval_seconds=0.0),
+            cache=DiskResponseCache(root=tmp_path / "cache"),
+        )
+        with PitStore(":memory:") as store:
+            orig_ingest = store.ingest_integrated_batch
+
+            def boom_on_bad(batch: IntegratedFilingsBatch, **kw: object) -> None:
+                if batch.symbol == "BAD":
+                    raise sqlite3.OperationalError("database is locked")
+                orig_ingest(batch, ingested_at_utc=_utc(2026, 12, 31, 12, 0, 0))
+
+            monkeypatch.setattr(store, "ingest_integrated_batch", boom_on_bad)
+            summary = sync_cohort(
+                ("BAD", "GOOD"),
+                client=client,
+                store=store,
+                now_utc=_utc(2026, 12, 31, 12, 0, 0),
+                index_key=None,
+            )
+            statuses = {r.symbol: r.status for r in summary.results}
+            assert statuses == {"BAD": SyncStatus.SYNC_ERROR, "GOOD": SyncStatus.OK}

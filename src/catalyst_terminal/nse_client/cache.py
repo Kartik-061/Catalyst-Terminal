@@ -13,6 +13,10 @@ from pathlib import Path
 from catalyst_terminal.nse_client.contracts import NseValidationError
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
 def _validate_cache_path(raw_path: Path | str) -> Path:
     raw_str = str(raw_path)
     if not raw_str or raw_str != raw_str.strip() or raw_str in {".", ".."}:
@@ -20,8 +24,9 @@ def _validate_cache_path(raw_path: Path | str) -> Path:
     path = Path(raw_str) if isinstance(raw_path, str) else raw_path
     if not path.parts or path.name in {"", ".", ".."}:
         raise NseValidationError(f"Invalid cache path: {raw_path!r}")
-    for candidate in (path, *path.parents):
-        if candidate.is_symlink():
+    abs_path = Path(os.path.abspath(path))
+    for candidate in (abs_path, *abs_path.parents):
+        if _is_link_or_junction(candidate):
             raise NseValidationError(f"Refusing symlink cache path or ancestor: {candidate}")
     if path.exists() and not path.is_dir():
         raise NseValidationError(f"Cache root points to a non-directory file: {path}")
@@ -29,8 +34,9 @@ def _validate_cache_path(raw_path: Path | str) -> Path:
 
 
 def _validate_file_target(path: Path) -> None:
-    for candidate in (path, *path.parents):
-        if candidate.is_symlink():
+    abs_path = Path(os.path.abspath(path))
+    for candidate in (abs_path, *abs_path.parents):
+        if _is_link_or_junction(candidate):
             raise NseValidationError(f"Refusing symlink cache target or ancestor: {candidate}")
 
 
@@ -88,16 +94,18 @@ class DiskResponseCache:
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             cached_at = datetime.fromisoformat(str(meta["cached_at_utc"]))
+            if cached_at.tzinfo is None or cached_at.utcoffset() is None:
+                return None
             expected_sha = str(meta["sha256"])
-        except (OSError, ValueError, KeyError, TypeError):
+            age = (self._now_fn() - cached_at).total_seconds()
+            if age < 0.0 or age > ttl_seconds:
+                return None
+            raw = body_path.read_bytes()
+            if _sha256_hex(raw) != expected_sha:
+                return None
+            return raw.decode("utf-8")
+        except (OSError, ValueError, KeyError, TypeError, UnicodeDecodeError):
             return None
-        age = (self._now_fn() - cached_at).total_seconds()
-        if age < 0.0 or age > ttl_seconds:
-            return None
-        raw = body_path.read_bytes()
-        if _sha256_hex(raw) != expected_sha:
-            return None
-        return raw.decode("utf-8")
 
     def put_text(self, key: str, content: str) -> Path:
         """Persist UTF-8 text response atomically with SHA-256 and UTC timestamp metadata."""
@@ -123,9 +131,9 @@ class DiskResponseCache:
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             expected_sha = str(meta["sha256"])
+            raw = xml_path.read_bytes()
         except (OSError, ValueError, KeyError, TypeError):
             return None
-        raw = xml_path.read_bytes()
         actual_sha = _sha256_hex(raw)
         if actual_sha != expected_sha:
             return None

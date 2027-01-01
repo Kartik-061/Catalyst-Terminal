@@ -10,6 +10,7 @@ from catalyst_terminal.pit_store.queries import (
 )
 from catalyst_terminal.pit_store.schema import (
     SCHEMA_VERSION,
+    STORE_BACKEND_ERRORS,
     PitStoreError,
     PitStoreSchemaError,
     PitStoreValidationError,
@@ -22,6 +23,7 @@ from catalyst_terminal.pit_store.store import PitStore
 
 __all__ = [
     "SCHEMA_VERSION",
+    "STORE_BACKEND_ERRORS",
     "AsOfSnapshot",
     "IsinAliasRecord",
     "PitStore",

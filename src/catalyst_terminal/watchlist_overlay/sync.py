@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable, Sequence
 from datetime import datetime
 
@@ -17,7 +18,7 @@ from catalyst_terminal.watchlist_overlay.contracts import (
     SyncStatus,
 )
 
-_SYNC_ERRORS = (NseClientError, PitStoreError, OSError, ValueError)
+_SYNC_ERRORS = (NseClientError, PitStoreError, sqlite3.Error, OSError, ValueError)
 
 
 def _sync_single_symbol(
@@ -126,8 +127,12 @@ def sync_cohort(
     session_rotate_every: int | None = 20,
 ) -> CohortSyncSummary:
     """Sync cohort sequentially (<=1 worker) with non-fatal batch feeds and error isolation."""
+    if now_utc.tzinfo is None or now_utc.utcoffset() is None:
+        raise ValueError(f"now_utc must be timezone-aware, got {now_utc!r}")
     if session_rotate_every is not None and (
-        isinstance(session_rotate_every, bool) or session_rotate_every <= 0
+        isinstance(session_rotate_every, bool)
+        or not isinstance(session_rotate_every, int)
+        or session_rotate_every <= 0
     ):
         raise ValueError(
             f"session_rotate_every must be positive int or None, got {session_rotate_every!r}"

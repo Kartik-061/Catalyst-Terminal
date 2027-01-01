@@ -997,3 +997,102 @@ def test_cli_ablation_initial_capital_flag_and_validation(tmp_path: Path) -> Non
     payload = json.loads((out_ok / "ablation.json").read_text(encoding="utf-8"))
     eq_day0 = payload["hypotheses"][0]["stress_results"][0]["equity_curve"][0]["after_tax_equity"]
     assert eq_day0 == 10_000_000.0
+
+
+def test_v1_3_io_safety_windows_paths_csv_crlf_bidi_and_cli_sqlite_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import sqlite3
+
+    from catalyst_terminal.reporter_cli.io_safety import (
+        atomic_write_text,
+        csv_safe_cell,
+        sanitize_terminal_text,
+        validate_output_file_path,
+    )
+
+    # A-M5: Windows drive-relative, ADS, reserved device names, and junctions
+    for bad in ("C:report.html", "report.html:ads", "CON.html", "NUL"):
+        with pytest.raises(CliValidationError):
+            validate_output_file_path(bad, ensure_parent=False)
+
+    junc_dir = tmp_path / "junc_target"
+    junc_dir.mkdir()
+    orig_is_junction = Path.is_junction
+
+    def fake_junc(self: Path) -> bool:
+        return self == junc_dir or orig_is_junction(self)
+
+    monkeypatch.setattr(Path, "is_junction", fake_junc)
+    with pytest.raises(CliValidationError, match=r"symlink|junction"):
+        validate_output_file_path(junc_dir / "out.html", ensure_parent=False)
+    monkeypatch.setattr(Path, "is_junction", orig_is_junction)
+
+    # A-M6: exact CRLF preserved (no double \r\r\n on Windows)
+    csv_out = tmp_path / "exact.csv"
+    atomic_write_text(csv_out, "a,b\r\n1,2\r\n")
+    assert csv_out.read_bytes() == b"a,b\r\n1,2\r\n"
+
+    # CSV edge prefixes + bidi / C1 stripping
+    assert csv_safe_cell("\u200b=1+1").startswith("'")
+    assert csv_safe_cell("\ufeff=1+1").startswith("'")
+    assert csv_safe_cell("\nfoo").startswith("'")
+    assert csv_safe_cell("|cmd").startswith("'")
+    assert csv_safe_cell("%COMSPEC%").startswith("'")
+    cleaned = sanitize_terminal_text("\x9b31mHI\x9bm \x1b]0;UNTERM AB\u202eCD")
+    assert "\x9b" not in cleaned
+    assert "\u202e" not in cleaned
+    assert "31m" not in cleaned
+    assert "UNTERM" not in cleaned
+
+    # A-M7: sqlite3.Error caught cleanly returning exit 2 + no dir created on bad --as-of
+    db_path = tmp_path / "corrupt.db"
+    db_path.write_text("not a db", encoding="utf-8")
+
+    @contextmanager
+    def bad_store(_p: Path) -> Iterator[PitStore]:
+        raise sqlite3.DatabaseError("file is not a database")
+
+    stderr = io.StringIO()
+    rc_db = main(
+        [
+            "overlay",
+            "--db",
+            str(db_path),
+            "--universe",
+            "symbols",
+            "--symbols",
+            "AAA",
+            "--out-dir",
+            str(tmp_path / "out_db_err"),
+        ],
+        store_factory=bad_store,
+        stdout=io.StringIO(),
+        stderr=stderr,
+    )
+    assert rc_db == 2
+    assert "DatabaseError" in stderr.getvalue()
+
+    never_created = tmp_path / "should_not_exist"
+    rc_bad_asof = main(
+        [
+            "overlay",
+            "--db",
+            str(db_path),
+            "--universe",
+            "symbols",
+            "--symbols",
+            "AAA",
+            "--as-of",
+            "2026-12-31T10:00:00",
+            "--out-dir",
+            str(never_created),
+        ],
+        store_factory=bad_store,
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+    assert rc_bad_asof == 2
+    assert not never_created.exists()

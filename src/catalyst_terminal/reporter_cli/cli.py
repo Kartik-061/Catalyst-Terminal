@@ -29,7 +29,7 @@ from catalyst_terminal.nse_client import (
     normalize_nse_symbol,
 )
 from catalyst_terminal.nse_client.parsers import parse_index_constituents_csv
-from catalyst_terminal.pit_store import PitStore, PitStoreError
+from catalyst_terminal.pit_store import STORE_BACKEND_ERRORS, PitStore
 from catalyst_terminal.reporter_cli.io_safety import (
     CliError,
     CliValidationError,
@@ -211,11 +211,11 @@ def _run_sync(
     ts_utc: datetime,
     stdout: TextIO,
 ) -> int:
-    # Upfront path checks strictly BEFORE opening store or invoking HTTP client_factory.
-    db_path = validate_output_file_path(args.db, ensure_parent=True)
-    cache_dir = validate_directory_path(args.cache_dir, create=True)
+    # Validate ALL paths and arguments strictly BEFORE creating directories or opening clients.
+    db_path = validate_output_file_path(args.db, ensure_parent=False)
+    cache_dir = validate_directory_path(args.cache_dir, create=False)
     out_dir: Path | None = (
-        validate_directory_path(args.out_dir, create=True) if args.out_dir is not None else None
+        validate_directory_path(args.out_dir, create=False) if args.out_dir is not None else None
     )
 
     universe = str(args.universe)
@@ -244,6 +244,11 @@ def _run_sync(
         explicit_syms = _parse_symbols_arg(args.symbols)
         raw_meta = args.metadata_index
         metadata_index = None if raw_meta in (None, "none") else str(raw_meta)
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
 
     with client_factory(cache_dir) as client, store_factory(db_path) as store:
         syms = explicit_syms
@@ -287,9 +292,10 @@ def _run_overlay(
     stdout: TextIO,
 ) -> int:
     db_path = validate_input_file_path(args.db, suffix=None)
-    out_dir = validate_directory_path(args.out_dir, create=True)
+    out_dir = validate_directory_path(args.out_dir, create=False)
     as_of_utc = parse_aware_iso_utc(args.as_of) if args.as_of is not None else ts_utc
     symbols, cohort_name = _resolve_offline_symbols(args)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     with store_factory(db_path) as store:
         report = build_cohort_overlay(
@@ -314,7 +320,7 @@ def _run_triage(
     stdout: TextIO,
 ) -> int:
     db_path = validate_input_file_path(args.db, suffix=None)
-    out_dir = validate_directory_path(args.out_dir, create=True)
+    out_dir = validate_directory_path(args.out_dir, create=False)
     as_of_utc = parse_aware_iso_utc(args.as_of) if args.as_of is not None else ts_utc
     symbols, cohort_name = _resolve_offline_symbols(args)
 
@@ -326,6 +332,7 @@ def _run_triage(
             cohort_name=cohort_name,
         )
     manifest = build_bigdata_triage_manifest(report, max_items=args.max_items)
+    out_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_text(out_dir / "triage_manifest.json", format_triage_json(manifest))
     atomic_write_text(out_dir / "triage_queue.md", format_triage_markdown(manifest))
     stdout.write(
@@ -344,7 +351,7 @@ def _run_ablation(
     db_path = validate_input_file_path(args.db, suffix=None)
     ohlcv_dir = validate_directory_path(args.ohlcv_dir, must_exist=True, create=False)
     bench_csv = validate_input_file_path(args.benchmark_csv, suffix=".csv")
-    out_dir = validate_directory_path(args.out_dir, create=True)
+    out_dir = validate_directory_path(args.out_dir, create=False)
     start_dt = _parse_iso_date_arg(args.start, "--start")
     end_dt = _parse_iso_date_arg(args.end, "--end")
     series_type = (
@@ -352,6 +359,8 @@ def _run_ablation(
         if args.benchmark_type == "tri"
         else BenchmarkSeriesType.PRICE_RETURN_ONLY
     )
+    friction_cfg = ExecutionFrictionConfig(initial_capital_inr=float(args.initial_capital))
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     valid_bars, dir_quarantined = load_ohlcv_directory(ohlcv_dir)
     benchmark = load_benchmark_csv(
@@ -359,7 +368,6 @@ def _run_ablation(
         series_type=series_type,
         benchmark_name=str(args.benchmark_name),
     )
-    friction_cfg = ExecutionFrictionConfig(initial_capital_inr=float(args.initial_capital))
     with store_factory(db_path) as store:
         report = run_preregistered_ablation(
             store=store,
@@ -440,12 +448,14 @@ def main(
     except (
         CliError,
         NseClientError,
-        PitStoreError,
         ForensicsValidationError,
         OverlayError,
         AblationError,
         OSError,
         ValueError,
     ) as exc:
+        err.write(f"error: {sanitize_terminal_text(f'{type(exc).__name__}: {exc}')}\n")
+        return 2
+    except STORE_BACKEND_ERRORS as exc:
         err.write(f"error: {sanitize_terminal_text(f'{type(exc).__name__}: {exc}')}\n")
         return 2

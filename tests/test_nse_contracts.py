@@ -71,11 +71,19 @@ def test_validate_nsearchives_url_accepts_xml_and_pdf() -> None:
         "https://nsearchives.nseindia.in/corporate/../secret.xml",
         "https://nsearchives.nseindia.in/corporate/a.xml#frag",
         "https://nsearchives.nseindia.in/corporate/a.xml\nX-Injected: 1",
+        "https://nsearchives.nseindia.in/corporate/xbrl/-",
+        "https://nsearchives.nseindia.in/corporate/%2e%2e/secret.xml",
+        "https://nsearchives.nseindia.in/corporate/a\x01.xml",
     ],
 )
 def test_validate_nsearchives_url_rejects_unsafe_or_null(bad_url: str) -> None:
     with pytest.raises(NseValidationError):
         validate_nsearchives_url(bad_url)
+
+
+def test_format_utc_iso_rejects_naive_datetime() -> None:
+    with pytest.raises(NseValidationError, match="timezone"):
+        format_utc_iso(datetime(2026, 12, 31, 10, 0, 0))
 
 
 @pytest.mark.parametrize(

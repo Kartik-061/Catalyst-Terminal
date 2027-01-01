@@ -413,3 +413,72 @@ def test_client_isolates_malformed_and_timed_out_xbrl_per_filing(
         assert list(batch.parsed_xbrl_by_seq_id.keys()) == ["GOOD3"]
         assert any("xbrl(BAD1): ExternalPayloadError" in w for w in batch.warnings)
         assert any("xbrl(TO2): NseFetchError" in w for w in batch.warnings)
+
+
+def test_client_does_not_cache_http_200_html_error_page(tmp_path: Path) -> None:
+    from catalyst_terminal.nse_client.contracts import ExternalPayloadError
+
+    attempts = [0]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.startswith("/companies-listing/"):
+            return httpx.Response(200, text="<html>ok</html>")
+        attempts[0] += 1
+        if attempts[0] == 1:
+            return httpx.Response(200, text="<html>Akamai Access Denied</html>")
+        return httpx.Response(200, json=[])
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = NseDisclosuresClient(
+            session=NseHttpSession(http_client=http_client, min_request_interval_seconds=0.0),
+            cache=DiskResponseCache(root=tmp_path / "cache"),
+        )
+        with pytest.raises(ExternalPayloadError):
+            client.fetch_event_calendar()
+        assert client.fetch_event_calendar() == ()
+        assert attempts[0] == 2
+
+
+def test_client_deduplicates_integrated_pages_and_isolates_validation_error(
+    tmp_path: Path,
+) -> None:
+    bad_redir_url = "https://nsearchives.nseindia.in/corporate/xbrl/INTEGRATED_REDIR_1_WEB.xml"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if req.url.path.startswith("/companies-listing/"):
+            return httpx.Response(200, text="<html>ok</html>")
+        if "/api/integrated-filing-results" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "size": 50,
+                    "page": -1,
+                    "totalCount": 2,
+                    "data": [
+                        {
+                            "seq_Id": "DUP1",
+                            "symbol": "DUPCO",
+                            "type": "Integrated Filing- Financials",
+                            "type_Sub": "Original",
+                            "consolidated": "Consolidated",
+                            "broadcast_Date": "23-Oct-2026 21:31:28",
+                            "xbrl": bad_redir_url,
+                        }
+                    ],
+                },
+            )
+        if url == bad_redir_url:
+            return httpx.Response(302, headers={"Location": "https://evil.example.com/x.xml"})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = NseDisclosuresClient(
+            session=NseHttpSession(http_client=http_client, min_request_interval_seconds=0.0),
+            cache=DiskResponseCache(root=tmp_path / "cache"),
+            max_pages=5,
+        )
+        batch = client.fetch_integrated_filings("DUPCO")
+        assert len(batch.filings) == 1
+        assert batch.parsed_xbrl_by_seq_id == {}
+        assert any("xbrl(DUP1): NseValidationError" in w for w in batch.warnings)

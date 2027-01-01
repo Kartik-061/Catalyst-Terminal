@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import csv
+import io
 import math
+import os
 from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
@@ -21,9 +23,12 @@ from catalyst_terminal.nse_client.contracts import NseValidationError, normalize
 
 
 def _check_symlink_free(path: Path) -> None:
-    for candidate in (path, *path.parents):
-        if candidate.is_symlink():
-            raise AblationValidationError(f"Refusing symlink path or ancestor: {candidate}")
+    if "\x00" in str(path):
+        raise AblationValidationError(f"NUL byte in path: {path!r}")
+    abs_path = Path(os.path.abspath(path))
+    for candidate in (abs_path, *abs_path.parents):
+        if candidate.is_symlink() or candidate.is_junction():
+            raise AblationValidationError(f"Refusing symlink or junction path: {candidate}")
 
 
 def _parse_iso_date(raw: str, context: str) -> date:
@@ -166,8 +171,8 @@ def load_ohlcv_csv(
         raise AblationValidationError(f"OHLCV CSV does not exist: {csv_path}")
 
     default_sym = _norm_sym(symbol, csv_path.name) if symbol is not None else None
-    text = csv_path.read_text(encoding="utf-8")
-    reader = csv.DictReader(text.splitlines())
+    text = csv_path.read_text(encoding="utf-8-sig")
+    reader = csv.DictReader(io.StringIO(text, newline=""))
     headers = (
         {c.strip().lower() for c in reader.fieldnames if c is not None}
         if reader.fieldnames is not None
@@ -251,8 +256,8 @@ def load_benchmark_csv(
     if not csv_path.is_file():
         raise AblationValidationError(f"Benchmark CSV does not exist: {csv_path}")
 
-    text = csv_path.read_text(encoding="utf-8")
-    reader = csv.DictReader(text.splitlines())
+    text = csv_path.read_text(encoding="utf-8-sig")
+    reader = csv.DictReader(io.StringIO(text, newline=""))
     headers = (
         {c.strip().lower() for c in reader.fieldnames if c is not None}
         if reader.fieldnames is not None

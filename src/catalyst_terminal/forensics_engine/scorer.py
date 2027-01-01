@@ -29,9 +29,25 @@ _SEVERITY_RANK: dict[ForensicFlagSeverity, int] = {
 
 def _scope_label(
     snapshot: AsOfSnapshot,
-) -> Literal["CONSOLIDATED", "STANDALONE_FALLBACK", "NONE"]:
-    if not snapshot.filings:
+    *,
+    has_filings: bool,
+    override: Literal[
+        "CONSOLIDATED",
+        "STANDALONE_FALLBACK",
+        "STANDALONE_NEWER_THAN_CONSOL",
+        "NONE",
+    ]
+    | None = None,
+) -> Literal[
+    "CONSOLIDATED",
+    "STANDALONE_FALLBACK",
+    "STANDALONE_NEWER_THAN_CONSOL",
+    "NONE",
+]:
+    if not has_filings:
         return "NONE"
+    if override is not None:
+        return override
     if snapshot.consolidation_scope == ConsolidationScope.STANDALONE:
         return "STANDALONE_FALLBACK"
     return "CONSOLIDATED"
@@ -57,21 +73,49 @@ def evaluate_company_snapshot(
     prior_pledge: PledgeRecord | None = None,
     revision_count_180d: int = 0,
     thresholds: ForensicsThresholds = DEFAULT_THRESHOLDS,
+    scope_label_override: Literal[
+        "CONSOLIDATED",
+        "STANDALONE_FALLBACK",
+        "STANDALONE_NEWER_THAN_CONSOL",
+        "NONE",
+    ]
+    | None = None,
 ) -> CompanyForensicReport:
     """Deterministically score an AsOfSnapshot with zero SQLite or HTTP side effects."""
     if snapshot.as_of_utc.tzinfo is None or snapshot.as_of_utc.utcoffset() is None:
         raise ForensicsValidationError("snapshot.as_of_utc must be timezone-aware")
-    if isinstance(revision_count_180d, bool) or revision_count_180d < 0:
+    if (
+        isinstance(revision_count_180d, bool)
+        or not isinstance(revision_count_180d, int)
+        or revision_count_180d < 0
+    ):
         raise ForensicsValidationError(
             f"revision_count_180d must be non-negative int, got {revision_count_180d!r}"
         )
-    primary = snapshot.filings[0] if snapshot.filings else None
+    safe_filings = tuple(
+        f
+        for f in snapshot.filings
+        if f.symbol == snapshot.symbol
+        and f.effective_available_at_utc is not None
+        and f.effective_available_at_utc <= snapshot.as_of_utc
+    )
+    sa_filings = (
+        tuple(
+            f
+            for f in standalone_snapshot.filings
+            if f.symbol == snapshot.symbol
+            and f.effective_available_at_utc is not None
+            and f.effective_available_at_utc <= snapshot.as_of_utc
+        )
+        if standalone_snapshot is not None and standalone_snapshot.symbol == snapshot.symbol
+        else ()
+    )
+    primary = safe_filings[0] if safe_filings else None
     regime = classify_sector_regime(snapshot.security, primary, thresholds)
-    sa_filings = standalone_snapshot.filings if standalone_snapshot is not None else ()
 
     quality = evaluate_quality(
         sector_regime=regime,
-        filings=snapshot.filings,
+        filings=safe_filings,
         standalone_filings=sa_filings,
         thresholds=thresholds,
     )
@@ -83,7 +127,7 @@ def evaluate_company_snapshot(
     )
     event_flags = evaluate_events(snapshot, thresholds=thresholds)
     extra_flags: list[ForensicFlag] = []
-    if not snapshot.filings:
+    if not safe_filings:
         extra_flags.append(
             ForensicFlag(
                 "NO_NSE_FILINGS_AVAILABLE",
@@ -97,7 +141,11 @@ def evaluate_company_snapshot(
         symbol=snapshot.symbol,
         as_of_utc=snapshot.as_of_utc,
         sector_regime=regime,
-        consolidation_scope_used=_scope_label(snapshot),
+        consolidation_scope_used=_scope_label(
+            snapshot,
+            has_filings=bool(safe_filings),
+            override=scope_label_override,
+        ),
         primary_period_end=primary.period_end if primary is not None else None,
         primary_seq_id=primary.seq_id if primary is not None else None,
         cfo_to_pat=quality.cfo_to_pat,

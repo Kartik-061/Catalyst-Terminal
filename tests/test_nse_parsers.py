@@ -295,3 +295,25 @@ def test_announcements_has_xbrl_string_bool_and_pit_side_variants() -> None:
         "BUY",
         "PLEDGE",
     ]
+
+
+def test_parse_shareholding_revised_legacy_bad_date_and_sast_pct_sold(
+    nse_fixtures_dir: Path,
+) -> None:
+    shp = parse_shareholding_master(
+        (nse_fixtures_dir / "shareholding_coforge.json").read_text(encoding="utf-8"),
+        default_symbol="COFORGE",
+    )
+    assert shp[1].revised_data is True
+    assert shp[1].xbrl_url is None  # .../xbrl/- must normalize to None
+
+    bad_legacy = '[{"symbol":"COFORGE","seqNumber":"1","broadCastDate":"31/03/2005"}]'
+    kept, dropped = parse_legacy_financial_results(bad_legacy, default_symbol="COFORGE")
+    assert kept == ()
+    assert dropped == 1
+
+    sast = parse_sast_reg29(
+        (nse_fixtures_dir / "sast_reg29_coforge.json").read_text(encoding="utf-8"),
+        default_symbol="COFORGE",
+    )
+    assert sast[1].pct_sold == pytest.approx(2.0)

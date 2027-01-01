@@ -7,6 +7,7 @@ import math
 import re
 from collections.abc import Sequence
 from datetime import date, datetime
+from typing import Literal
 
 from catalyst_terminal.forensics_engine import (
     ForensicFlagSeverity,
@@ -58,11 +59,11 @@ _RISK_CODES: frozenset[str] = frozenset(
 )
 
 
-_MD_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_MD_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 
 def _sanitize_md_cell(value: str) -> str:
-    return _MD_CTRL_RE.sub(" ", value).strip().replace("|", r"\|")
+    return _MD_CTRL_RE.sub(" ", value).strip().replace("\\", "\\\\").replace("|", r"\|")
 
 
 def _nearest_meeting(
@@ -108,10 +109,25 @@ def build_cohort_overlay(
             as_of_utc,
             consolidation_scope=ConsolidationScope.STANDALONE,
         )
-        if consol_snap.filings:
+        sa_end = sa_snap.filings[0].period_end if sa_snap.filings else None
+        consol_end = consol_snap.filings[0].period_end if consol_snap.filings else None
+        scope_override: Literal[
+            "CONSOLIDATED",
+            "STANDALONE_FALLBACK",
+            "STANDALONE_NEWER_THAN_CONSOL",
+            "NONE",
+        ] | None = None
+        if consol_snap.filings and sa_snap.filings and (
+            sa_end is not None and consol_end is not None and sa_end > consol_end
+        ):
+            primary_snap = sa_snap
+            compare_sa = None
+            scope_used: ConsolidationScope | None = ConsolidationScope.STANDALONE
+            scope_override = "STANDALONE_NEWER_THAN_CONSOL"
+        elif consol_snap.filings:
             primary_snap = consol_snap
             compare_sa = sa_snap if sa_snap.filings else None
-            scope_used: ConsolidationScope | None = ConsolidationScope.CONSOLIDATED
+            scope_used = ConsolidationScope.CONSOLIDATED
         elif sa_snap.filings:
             primary_snap = sa_snap
             compare_sa = None
@@ -134,6 +150,7 @@ def build_cohort_overlay(
             prior_pledge=prior_pledge,
             revision_count_180d=rev_count,
             thresholds=thresholds,
+            scope_label_override=scope_override,
         )
         risk_cnt = sum(1 for f in report.flags if f.severity == ForensicFlagSeverity.RISK)
         watch_cnt = sum(1 for f in report.flags if f.severity == ForensicFlagSeverity.WATCH)
@@ -197,7 +214,9 @@ def build_bigdata_triage_manifest(
     max_items: int | None = None,
 ) -> TriageManifest:
     """Build offline triage manifest strictly containing RISK/WATCH-flagged symbols."""
-    if max_items is not None and (isinstance(max_items, bool) or max_items <= 0):
+    if max_items is not None and (
+        isinstance(max_items, bool) or not isinstance(max_items, int) or max_items <= 0
+    ):
         raise OverlayValidationError(f"max_items must be positive int or None, got {max_items!r}")
 
     items: list[TriageItem] = []

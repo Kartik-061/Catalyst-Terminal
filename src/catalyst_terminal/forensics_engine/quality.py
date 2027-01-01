@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -60,15 +61,26 @@ def _unavailable(
     )
 
 
+def _is_finite_num(val: float | int | None) -> bool:
+    return (
+        val is not None
+        and not isinstance(val, bool)
+        and isinstance(val, (int, float))
+        and math.isfinite(val)
+    )
+
+
 def _duration_facts(filing: StoredFiling, tag: str) -> list[XbrlFactRecord]:
     return [
         f
         for f in filing.facts
         if f.tag == tag
-        and f.numeric_value is not None
+        and _is_finite_num(f.numeric_value)
         and f.period_start is not None
         and f.period_end is not None
         and f.duration_days is not None
+        and not isinstance(f.duration_days, bool)
+        and f.duration_days > 0
     ]
 
 
@@ -76,6 +88,10 @@ def _pick_cumulative_fact(filing: StoredFiling, tag: str) -> XbrlFactRecord | No
     cands = _duration_facts(filing, tag)
     if not cands:
         return None
+    if filing.period_end is not None:
+        at_primary = [f for f in cands if f.period_end == filing.period_end]
+        if at_primary:
+            return max(at_primary, key=lambda f: f.duration_days or 0)
     return max(cands, key=lambda f: (f.period_end or date.min, f.duration_days or 0))
 
 
@@ -83,8 +99,14 @@ def _pick_quarter_preferred_fact(filing: StoredFiling, tag: str) -> XbrlFactReco
     cands = _duration_facts(filing, tag)
     if not cands:
         return None
-    latest_end = max(f.period_end for f in cands if f.period_end is not None)
-    at_latest = [f for f in cands if f.period_end == latest_end]
+    if filing.period_end is not None:
+        at_latest = [f for f in cands if f.period_end == filing.period_end]
+        if not at_latest:
+            latest_end = max(f.period_end for f in cands if f.period_end is not None)
+            at_latest = [f for f in cands if f.period_end == latest_end]
+    else:
+        latest_end = max(f.period_end for f in cands if f.period_end is not None)
+        at_latest = [f for f in cands if f.period_end == latest_end]
     standalone = [f for f in at_latest if (f.duration_days or 0) <= _STANDALONE_MAX_DAYS]
     if standalone:
         return min(standalone, key=lambda f: f.duration_days or 0)
@@ -106,7 +128,7 @@ def _get_matching_duration_fact(
 
 def _get_instant_fact(filing: StoredFiling, tag: str, instant: date) -> XbrlFactRecord | None:
     for f in filing.facts:
-        if f.tag == tag and f.numeric_value is not None and f.instant == instant:
+        if f.tag == tag and _is_finite_num(f.numeric_value) and f.instant == instant:
             return f
     return None
 
@@ -116,26 +138,33 @@ def _find_opening_assets(
     period_start: date,
 ) -> XbrlFactRecord | None:
     window_low = period_start - timedelta(days=_OPENING_ASSET_WINDOW_DAYS)
-    matches: list[XbrlFactRecord] = []
+    matches: list[tuple[date, float, XbrlFactRecord]] = []
     for filing in filings:
+        avail_ts = filing.effective_available_at_utc.timestamp() if (
+            filing.effective_available_at_utc is not None
+        ) else 0.0
         for f in filing.facts:
             if (
                 f.tag == "Assets"
-                and f.numeric_value is not None
+                and _is_finite_num(f.numeric_value)
                 and f.instant is not None
                 and window_low <= f.instant <= period_start
             ):
-                matches.append(f)
+                matches.append((f.instant, avail_ts, f))
     if not matches:
         return None
-    return max(matches, key=lambda f: f.instant or date.min)
+    return max(matches, key=lambda item: (item[0], item[1]))[2]
 
 
 def _is_q1_or_q3_omitted(filing: StoredFiling) -> bool:
     rq = (filing.reporting_quarter or "").strip().lower()
     if rq:
+        if "half" in rq:
+            return False
         return any(tok in rq for tok in _Q1_Q3_TOKENS)
-    durations = [f.duration_days for f in filing.facts if f.duration_days is not None]
+    durations = [
+        f.duration_days for f in filing.facts if f.duration_days is not None and f.duration_days > 0
+    ]
     if durations:
         return max(durations) <= _STANDALONE_MAX_DAYS
     return False
@@ -580,6 +609,12 @@ def _compute_banking_metrics(
                 )
             )
         for prev_f in prior_filings:
+            if (
+                primary.period_end is not None
+                and prev_f.period_end is not None
+                and prev_f.period_end >= primary.period_end
+            ):
+                continue
             prev_gnpa = _pick_quarter_preferred_fact(prev_f, "PercentageOfGrossNpa")
             if prev_gnpa is None or prev_gnpa.numeric_value is None:
                 continue
@@ -647,7 +682,13 @@ def _compute_consol_standalone_cfo_gap(
         )
     sa_match: XbrlFactRecord | None = None
     for sa_f in standalone_filings:
-        if sa_f.consolidation_scope == ConsolidationScope.CONSOLIDATED:
+        if sa_f.consolidation_scope != ConsolidationScope.STANDALONE:
+            continue
+        if (
+            primary.period_end is not None
+            and sa_f.period_end is not None
+            and sa_f.period_end != primary.period_end
+        ):
             continue
         cand = _get_matching_duration_fact(
             sa_f,
@@ -803,6 +844,12 @@ def evaluate_quality(
                 )
             )
         for prev_f in filings[1:]:
+            if (
+                primary.period_end is not None
+                and prev_f.period_end is not None
+                and prev_f.period_end >= primary.period_end
+            ):
+                continue
             prev_dso = _compute_dso(prev_f)
             if prev_dso.value is None or not _comparable_duration(dso, prev_dso):
                 continue

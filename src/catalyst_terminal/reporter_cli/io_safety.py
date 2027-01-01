@@ -10,10 +10,18 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_C1_OSC_RE = re.compile(r"\x9d[^\x9c\x07\x1b]*(?:\x9c|\x07|\x1b\\)?")
+_C1_CSI_RE = re.compile(r"\x9b(?:[0-?]+[ -/]*[@-~]?|[ -/]+[@-~]|m)")
+_DCS_RE = re.compile(r"\x1bP.*?(?:\x1b\\|\x9c|$)", re.DOTALL)
+_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?")
 _CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_BIDI_FMT_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
-_CSV_DANGEROUS_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_DANGEROUS_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n", "|", "%")
+_WIN_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+     *(f"LPT{i}" for i in range(1, 10))}
+)
 
 
 class CliError(Exception):
@@ -36,13 +44,26 @@ def _validate_raw_path(raw_path: Path | str) -> Path:
     path = Path(raw_str) if isinstance(raw_path, str) else raw_path
     if not path.parts or path.name in {"", ".", ".."}:
         raise CliValidationError(f"Invalid path: {raw_path!r}")
+    if bool(path.drive) != bool(path.root):
+        raise CliValidationError(f"Drive-relative path refused: {raw_path!r}")
+    for idx, part in enumerate(path.parts):
+        if idx == 0 and path.drive:
+            continue
+        if ":" in part:
+            raise CliValidationError(f"NTFS alternate data stream / ':' refused: {raw_path!r}")
+        if part not in {".", ".."} and part.endswith("."):
+            raise CliValidationError(f"Trailing dot path segment refused: {raw_path!r}")
+        stem = part.split(".", 1)[0].upper()
+        if stem in _WIN_RESERVED_NAMES:
+            raise CliValidationError(f"Windows reserved device name refused: {raw_path!r}")
     return path
 
 
 def _check_symlink_free(path: Path) -> None:
-    for candidate in (path, *path.parents):
-        if candidate.is_symlink():
-            raise CliValidationError(f"Refusing symlink path or ancestor: {candidate}")
+    abs_path = Path(os.path.abspath(path))
+    for candidate in (abs_path, *abs_path.parents):
+        if candidate.is_symlink() or candidate.is_junction():
+            raise CliValidationError(f"Refusing symlink or junction path: {candidate}")
 
 
 def validate_output_file_path(
@@ -106,6 +127,7 @@ def atomic_write_text(
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
+            newline="",
             dir=validated.parent,
             prefix=prefix,
             suffix=".tmp",
@@ -113,8 +135,10 @@ def atomic_write_text(
         ) as handle:
             tmp_path = Path(handle.name)
             handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp_path, validated)
-    except Exception:
+    except BaseException:
         if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
         raise
@@ -126,7 +150,7 @@ def csv_safe_cell(value: object) -> str:
     if value is None:
         return ""
     text = str(value)
-    stripped = text.lstrip()
+    stripped = _BIDI_FMT_RE.sub("", text).lstrip(" \t")
     if text and (
         text[0] in _CSV_DANGEROUS_PREFIXES
         or (stripped and stripped[0] in _CSV_DANGEROUS_PREFIXES)
@@ -136,13 +160,17 @@ def csv_safe_cell(value: object) -> str:
 
 
 def sanitize_terminal_text(value: object) -> str:
-    """Strip ANSI CSI/OSC/ESC sequences and C0/C1 control chars before terminal output."""
+    """Strip ANSI/C1 CSI/OSC/DCS/ESC, C0/C1 controls, and bidi format chars."""
     if value is None:
         return ""
     text = str(value)
+    text = _DCS_RE.sub(" ", text)
     text = _OSC_RE.sub(" ", text)
+    text = _C1_OSC_RE.sub(" ", text)
     text = _CSI_RE.sub(" ", text)
+    text = _C1_CSI_RE.sub(" ", text)
     text = text.replace("\x1b", " ")
+    text = _BIDI_FMT_RE.sub("", text)
     return _CTRL_RE.sub(" ", text).strip()
 
 

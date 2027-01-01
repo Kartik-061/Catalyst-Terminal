@@ -99,6 +99,10 @@ class PitStore:
     def _read_tx(self) -> None:
         self._conn.execute("BEGIN DEFERRED")
 
+    def _safe_rollback(self) -> None:
+        if self._conn.in_transaction:
+            self._conn.execute("ROLLBACK")
+
     def _record_isin_alias(
         self,
         *,
@@ -113,13 +117,29 @@ class PitStore:
         cleaned = isin.strip().upper()
         if not cleaned:
             return
-        if authoritative_current:
+        should_promote = authoritative_current
+        if authoritative_current and source == "index_csv":
+            newer_quote = self._conn.execute(
+                """
+                SELECT 1 FROM isin_aliases
+                WHERE symbol = ? AND isin != ? AND is_current = 1
+                  AND source = 'quote_meta' AND last_seen_utc > ?
+                LIMIT 1
+                """,
+                (symbol, cleaned, seen_iso),
+            ).fetchone()
+            if newer_quote is not None:
+                should_promote = False
+        if should_promote:
             self._conn.execute(
                 "UPDATE isin_aliases SET is_current = 0 WHERE symbol = ? AND isin != ?",
                 (symbol, cleaned),
             )
         existing = self._conn.execute(
-            "SELECT is_current FROM isin_aliases WHERE symbol = ? AND isin = ?",
+            """
+            SELECT is_current, source, first_seen_utc, last_seen_utc
+            FROM isin_aliases WHERE symbol = ? AND isin = ?
+            """,
             (symbol, cleaned),
         ).fetchone()
         if existing is None:
@@ -129,17 +149,25 @@ class PitStore:
                     (symbol, isin, is_current, source, first_seen_utc, last_seen_utc)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (symbol, cleaned, 1 if authoritative_current else 0, source, seen_iso, seen_iso),
+                (symbol, cleaned, 1 if should_promote else 0, source, seen_iso, seen_iso),
             )
         else:
-            new_current = 1 if (authoritative_current or int(existing["is_current"]) == 1) else 0
+            prev_current = int(existing["is_current"]) == 1
+            prev_source = str(existing["source"])
+            first_seen = min(str(existing["first_seen_utc"]), seen_iso)
+            last_seen = max(str(existing["last_seen_utc"]), seen_iso)
+            new_current = 1 if (should_promote or prev_current) else 0
+            if should_promote or (not prev_current and seen_iso >= str(existing["last_seen_utc"])):
+                new_source = source
+            else:
+                new_source = prev_source
             self._conn.execute(
                 """
                 UPDATE isin_aliases
-                SET is_current = ?, last_seen_utc = ?, source = ?
+                SET is_current = ?, first_seen_utc = ?, last_seen_utc = ?, source = ?
                 WHERE symbol = ? AND isin = ?
                 """,
-                (new_current, seen_iso, source, symbol, cleaned),
+                (new_current, first_seen, last_seen, new_source, symbol, cleaned),
             )
 
     def _build_name_lookup(
@@ -171,15 +199,22 @@ class PitStore:
         for norm_name, (sym, isin) in unique_map.items():
             cur = self._conn.execute(
                 """
-                UPDATE pledges SET symbol = ?, isin = COALESCE(isin, ?)
-                WHERE symbol IS NULL AND normalized_company_name = ?
+                UPDATE pledges
+                SET symbol = ?, symbol_source = 'NAME_BACKFILL', isin = COALESCE(isin, ?)
+                WHERE symbol IS NULL
+                  AND (symbol_source IS NULL OR symbol_source = 'NAME_BACKFILL')
+                  AND normalized_company_name = ?
                 """,
                 (sym, isin, norm_name),
             )
             updated += max(cur.rowcount, 0)
         for norm_name in ambiguous:
             self._conn.execute(
-                "UPDATE pledges SET symbol = NULL WHERE normalized_company_name = ?",
+                """
+                UPDATE pledges
+                SET symbol = NULL, isin = NULL, symbol_source = NULL
+                WHERE symbol_source = 'NAME_BACKFILL' AND normalized_company_name = ?
+                """,
                 (norm_name,),
             )
         return updated
@@ -250,8 +285,8 @@ class PitStore:
             backfilled = self._backfill_pledges()
             self._conn.execute("COMMIT")
             return backfilled
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def upsert_quote_metadata(
@@ -296,8 +331,8 @@ class PitStore:
             )
             self._backfill_pledges()
             self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def _insert_one_filing(
@@ -343,6 +378,20 @@ class PitStore:
         )
         audited_int = int(audited_val) if audited_val is not None else None
         raw_sha = parsed.raw_sha256 if parsed is not None else None
+        if parsed is not None:
+            existing_sha_row = self._conn.execute(
+                "SELECT raw_sha256 FROM filings WHERE seq_id = ?",
+                (pk,),
+            ).fetchone()
+            if (
+                existing_sha_row is not None
+                and existing_sha_row[0] is not None
+                and str(existing_sha_row[0]) != parsed.raw_sha256
+            ):
+                raise PitStoreValidationError(
+                    f"Conflicting raw_sha256 for seq_id={pk}: "
+                    f"existing={existing_sha_row[0]} vs new={parsed.raw_sha256}"
+                )
 
         self._conn.execute(
             """
@@ -357,10 +406,12 @@ class PitStore:
             ON CONFLICT(seq_id) DO UPDATE SET
                 taxonomy = CASE
                     WHEN filings.raw_sha256 IS NULL AND excluded.raw_sha256 IS NOT NULL
+                         AND excluded.taxonomy != 'OTHER'
                     THEN excluded.taxonomy ELSE filings.taxonomy
                 END,
                 consolidation_scope = CASE
                     WHEN filings.raw_sha256 IS NULL AND excluded.raw_sha256 IS NOT NULL
+                         AND excluded.consolidation_scope != 'UNKNOWN'
                     THEN excluded.consolidation_scope ELSE filings.consolidation_scope
                 END,
                 period_start = CASE
@@ -399,6 +450,21 @@ class PitStore:
                     THEN COALESCE(excluded.audited, filings.audited)
                     ELSE COALESCE(filings.audited, excluded.audited)
                 END,
+                broadcast_ts_utc = COALESCE(filings.broadcast_ts_utc, excluded.broadcast_ts_utc),
+                revised_ts_utc = COALESCE(filings.revised_ts_utc, excluded.revised_ts_utc),
+                creation_ts_utc = COALESCE(filings.creation_ts_utc, excluded.creation_ts_utc),
+                effective_available_at_utc = COALESCE(
+                    filings.effective_available_at_utc,
+                    excluded.effective_available_at_utc
+                ),
+                availability_source = CASE
+                    WHEN filings.availability_source = 'MISSING'
+                         AND excluded.availability_source != 'MISSING'
+                    THEN excluded.availability_source ELSE filings.availability_source
+                END,
+                xbrl_url = COALESCE(filings.xbrl_url, excluded.xbrl_url),
+                pdf_url = COALESCE(filings.pdf_url, excluded.pdf_url),
+                revision_remark = COALESCE(filings.revision_remark, excluded.revision_remark),
                 raw_sha256 = COALESCE(filings.raw_sha256, excluded.raw_sha256)
             """,
             (
@@ -509,8 +575,8 @@ class PitStore:
                     allow_missing_timestamp=allow_missing_timestamp,
                 )
             self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def upsert_announcements(
@@ -554,8 +620,8 @@ class PitStore:
                     authoritative_current=False,
                 )
             self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def upsert_board_meetings(
@@ -600,8 +666,8 @@ class PitStore:
                     authoritative_current=False,
                 )
             self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def upsert_event_calendar(
@@ -628,8 +694,8 @@ class PitStore:
                     (key, sym, r.company_name, r.purpose, r.description, ev_date, fetched_iso),
                 )
             self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def upsert_corporate_actions(self, records: Sequence[CorporateActionRecord]) -> None:
@@ -645,16 +711,21 @@ class PitStore:
                 key = deterministic_key([sym, ex_d, rec_d, r.subject])
                 self._conn.execute(
                     """
-                    INSERT OR IGNORE INTO corporate_actions (
+                    INSERT INTO corporate_actions (
                         action_key, symbol, isin, company_name, subject,
                         ex_date, record_date, face_value, broadcast_ts_utc
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(action_key) DO UPDATE SET
+                        broadcast_ts_utc = COALESCE(
+                            corporate_actions.broadcast_ts_utc,
+                            excluded.broadcast_ts_utc
+                        )
                     """,
                     (key, sym, r.isin, r.company_name, r.subject, ex_d, rec_d, face_val, b_iso),
                 )
             self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def upsert_shareholding(self, records: Sequence[ShareholdingRecord]) -> None:
@@ -684,8 +755,8 @@ class PitStore:
                     ),
                 )
             self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def upsert_pledges(
@@ -702,10 +773,12 @@ class PitStore:
             for r in records:
                 norm_name = r.normalized_company_name or normalize_company_name(r.company_name)
                 resolved_sym = normalize_nse_symbol(r.symbol) if r.symbol is not None else None
+                symbol_source: str | None = "EXPLICIT" if resolved_sym is not None else None
                 resolved_isin = r.isin
                 if resolved_sym is None:
                     if norm_name in unique_map:
                         resolved_sym, sec_isin = unique_map[norm_name]
+                        symbol_source = "NAME_BACKFILL"
                         resolved_isin = resolved_isin or sec_isin
                     else:
                         unmatched += 1
@@ -713,22 +786,32 @@ class PitStore:
                             ambig_seen.add(norm_name)
                 shp_d = opt_date_iso(r.shp_date)
                 b_iso = optional_utc_iso(r.broadcast_ts_utc, "broadcast_ts_utc")
-                key = deterministic_key([norm_name, shp_d, b_iso])
+                entity_key = resolved_sym if r.symbol is not None else r.isin
+                key = deterministic_key([norm_name, r.company_name, entity_key, shp_d, b_iso])
                 self._conn.execute(
                     """
                     INSERT INTO pledges (
-                        pledge_key, symbol, isin, company_name, normalized_company_name,
-                        shp_date, broadcast_ts_utc, tot_issued_shares, tot_promoter_holding,
-                        perc_promoter_holding, perc_promoter_shares_pledged,
-                        num_shares_pledged, perc_total_shares_pledged
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        pledge_key, symbol, symbol_source, isin, company_name,
+                        normalized_company_name, shp_date, broadcast_ts_utc,
+                        tot_issued_shares, tot_promoter_holding, perc_promoter_holding,
+                        perc_promoter_shares_pledged, num_shares_pledged,
+                        perc_total_shares_pledged
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(pledge_key) DO UPDATE SET
-                        symbol = COALESCE(pledges.symbol, excluded.symbol),
+                        symbol = CASE
+                            WHEN excluded.symbol_source = 'EXPLICIT' THEN excluded.symbol
+                            ELSE COALESCE(pledges.symbol, excluded.symbol)
+                        END,
+                        symbol_source = CASE
+                            WHEN excluded.symbol_source = 'EXPLICIT' THEN 'EXPLICIT'
+                            ELSE COALESCE(pledges.symbol_source, excluded.symbol_source)
+                        END,
                         isin = COALESCE(pledges.isin, excluded.isin)
                     """,
                     (
                         key,
                         resolved_sym,
+                        symbol_source,
                         resolved_isin,
                         r.company_name,
                         norm_name,
@@ -751,8 +834,8 @@ class PitStore:
                 written += 1
             self._conn.execute("COMMIT")
             return written, unmatched, tuple(sorted(ambig_seen))
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def upsert_sast(self, records: Sequence[SastRecord]) -> None:
@@ -766,9 +849,9 @@ class PitStore:
                     INSERT OR IGNORE INTO sast_filings (
                         application_no, symbol, acquirer_name, promoter_type,
                         acq_sale_type, acquisition_mode, reg_type,
-                        shares_acquired, shares_sold, pct_acquired, pct_after,
+                        shares_acquired, shares_sold, pct_acquired, pct_sold, pct_after,
                         reported_ts_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         r.application_no,
@@ -781,13 +864,14 @@ class PitStore:
                         require_finite_float(r.shares_acquired, "sast.shares_acquired"),
                         require_finite_float(r.shares_sold, "sast.shares_sold"),
                         require_finite_float(r.pct_acquired, "sast.pct_acquired"),
+                        require_finite_float(r.pct_sold, "sast.pct_sold"),
                         require_finite_float(r.pct_after, "sast.pct_after"),
                         optional_utc_iso(r.reported_ts_utc, "reported_ts_utc"),
                     ),
                 )
             self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def upsert_pit_insiders(self, records: Sequence[PitInsiderRecord]) -> None:
@@ -820,8 +904,8 @@ class PitStore:
                     ),
                 )
             self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def query_as_of(
@@ -887,8 +971,8 @@ class PitStore:
             )
             self._conn.execute("COMMIT")
             return snap
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def list_archived_seq_ids(self, symbol: str | None = None) -> frozenset[str]:
@@ -927,8 +1011,8 @@ class PitStore:
             prior = select_prior_pledge(self._conn, symbol=norm_sym, as_of_iso=as_of_iso)
             self._conn.execute("COMMIT")
             return prior
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def count_recent_revisions(
@@ -958,8 +1042,8 @@ class PitStore:
             )
             self._conn.execute("COMMIT")
             return count
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def get_filing_history(
@@ -981,8 +1065,8 @@ class PitStore:
             )
             self._conn.execute("COMMIT")
             return hist
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def get_isin_aliases(self, symbol: str) -> tuple[IsinAliasRecord, ...]:
@@ -1012,8 +1096,8 @@ class PitStore:
             )
             self._conn.execute("COMMIT")
             return rows
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise
 
     def list_financial_filings(
@@ -1041,6 +1125,6 @@ class PitStore:
             )
             self._conn.execute("COMMIT")
             return rows
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            self._safe_rollback()
             raise

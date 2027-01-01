@@ -105,7 +105,7 @@ def _buy_affordable_qty(
     raw = budget_inr / per_share
     qty = _size_qty(raw, allow_fractional=allow_fractional)
     if not allow_fractional:
-        while qty > 0.0 and qty * per_share > budget_inr + 1e-12:
+        while qty > 0.0 and qty * per_share > budget_inr:
             qty -= 1.0
     return qty
 
@@ -201,6 +201,7 @@ def _run_single_pass(
     cash_inr = config.initial_capital_inr
     lots_by_sym: dict[str, deque[_Lot]] = {}
     last_close: dict[str, float] = {}
+    stale_streak: dict[str, int] = {}
     total_traded_notional = 0.0
     total_charges = 0.0
     total_tax = 0.0
@@ -210,6 +211,26 @@ def _run_single_pass(
 
     def _held_qty(sym: str) -> float:
         return sum(lot.qty for lot in lots_by_sym.get(sym, ()))
+
+    def _estimate_sell_tax(sym: str, qty_to_sell: float, dt: date, sell_exec_px: float) -> float:
+        if not apply_tax:
+            return 0.0
+        lots = lots_by_sym.get(sym)
+        if not lots:
+            return 0.0
+        remaining = qty_to_sell
+        est_tax = 0.0
+        for lot in lots:
+            if remaining <= 1e-12:
+                break
+            take = min(remaining, lot.qty)
+            gross_pnl = take * (sell_exec_px - lot.unit_exec_price)
+            if gross_pnl > 0.0:
+                is_ltcg = dt >= _add_12_months(lot.buy_date)
+                rate = cost_model.ltcg_tax_rate if is_ltcg else cost_model.stcg_tax_rate
+                est_tax += gross_pnl * rate
+            remaining -= take
+        return est_tax
 
     def _sell(sym: str, qty_to_sell: float, dt: date, open_px: float) -> None:
         nonlocal cash_inr, total_traded_notional, total_charges, total_tax, trade_count
@@ -240,10 +261,18 @@ def _run_single_pass(
                 lots.popleft()
         if not lots:
             lots_by_sym.pop(sym, None)
+            stale_streak.pop(sym, None)
 
         sell_stt = sell_notional * cost_model.stt_delivery_rate_per_leg
         charges = sell_stt + cost_model.cdsl_dp_per_sell_inr
-        cash_inr += sell_notional - charges - sell_tax
+        # Prevent fee-induced negative cash insolvency on tiny/crashed full exits.
+        max_outflow = max(0.0, cash_inr + sell_notional)
+        if charges + sell_tax > max_outflow:
+            eff_tax = min(sell_tax, max_outflow)
+            eff_charges = max(0.0, max_outflow - eff_tax)
+            sell_tax = eff_tax
+            charges = eff_charges
+        cash_inr = max(0.0, cash_inr + sell_notional - charges - sell_tax)
         total_traded_notional += sell_notional
         total_charges += charges
         total_tax += sell_tax
@@ -312,7 +341,10 @@ def _run_single_pass(
                     if cur_qty > desired_qty:
                         trim_qty = cur_qty - desired_qty
                         sell_exec_px = bar.open * (1.0 - slip_rate)
-                        if trim_qty * sell_exec_px > cost_model.cdsl_dp_per_sell_inr:
+                        gross_sale = trim_qty * sell_exec_px
+                        est_stt = gross_sale * cost_model.stt_delivery_rate_per_leg
+                        est_tax = _estimate_sell_tax(sym, trim_qty, dt, sell_exec_px)
+                        if gross_sale - est_stt - est_tax > cost_model.cdsl_dp_per_sell_inr:
                             _sell(sym, trim_qty, dt, bar.open)
                 elif target_notional > cur_notional + 1e-6:
                     buy_requests.append((sym, target_notional - cur_notional, bar.open))
@@ -342,14 +374,16 @@ def _run_single_pass(
             if bar is not None:
                 last_close[sym] = bar.close
 
-        stale_held = 0
         held_value = 0.0
         for sym in lots_by_sym:
             bar = bar_lookup.get(sym, {}).get(dt)
             if bar is None:
-                stale_held += 1
+                stale_streak[sym] = stale_streak.get(sym, 0) + 1
+            else:
+                stale_streak[sym] = 0
             px = bar.close if bar is not None else last_close.get(sym, 0.0)
             held_value += _held_qty(sym) * px
+        stale_held = max((stale_streak.get(sym, 0) for sym in lots_by_sym), default=0)
 
         eq = cash_inr + held_value
         daily_ret = (eq / prev_eq - 1.0) if prev_eq > 0.0 else 0.0
@@ -421,6 +455,11 @@ def simulate_portfolio_stress(
     for mult in multipliers:
         bps = cfg.slippage_bps_one_way * mult
         slip_rate = bps / 10_000.0
+        if slip_rate >= 1.0:
+            raise AblationValidationError(
+                f"Effective slippage rate {slip_rate:.4f} must be < 1.0 "
+                f"(bps={cfg.slippage_bps_one_way}, mult={mult})"
+            )
         pre_curve, pre_turn, pre_chg, _, pre_trades, _, _ = _run_single_pass(
             trading_dates=trading_dates,
             bar_lookup=bar_lookup,
@@ -452,7 +491,7 @@ def simulate_portfolio_stress(
             for p, a in zip(pre_curve, aft_curve, strict=True)
         )
         pre_metrics = _compute_metrics(
-            curve=merged_curve,
+            curve=pre_curve,
             use_after_tax=False,
             initial_capital=cfg.initial_capital_inr,
             total_traded_notional=pre_turn,
@@ -462,7 +501,7 @@ def simulate_portfolio_stress(
             risk_free_rate_annual=cfg.risk_free_rate_annual,
         )
         aft_metrics = _compute_metrics(
-            curve=merged_curve,
+            curve=aft_curve,
             use_after_tax=True,
             initial_capital=cfg.initial_capital_inr,
             total_traded_notional=aft_turn,

@@ -23,16 +23,17 @@ from pathlib import Path
 
 # Construct forbidden marker patterns dynamically so this guard never self-matches on unborn HEAD.
 SUPPRESSION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"#\s*(?:ruff:\s*)?" + "noqa"),
-    re.compile(r"#\s*type:\s*" + "ignore"),
-    re.compile(r"#\s*mypy:\s*ignore-" + "errors"),
-    re.compile(r"#\s*pragma:\s*no\s+" + "cover"),
-    re.compile(r"@ts-" + "ignore"),
-    re.compile(r"@ts-" + "nocheck"),
-    re.compile(r"eslint-" + "disable"),
-    re.compile(r"biome-" + "ignore"),
-    re.compile(r"nosem" + "grep"),
-    re.compile(r"gitleaks:" + "allow"),
+    re.compile(r"#\s*(?:ruff:\s*)?" + "noqa", re.IGNORECASE),
+    re.compile(r"#\s*type:\s*" + "ignore", re.IGNORECASE),
+    re.compile(r"#\s*mypy:\s*ignore-" + "errors", re.IGNORECASE),
+    re.compile(r"#\s*mypy:\s*disable-error-" + "code", re.IGNORECASE),
+    re.compile(r"#\s*pragma:\s*no\s+" + "cover", re.IGNORECASE),
+    re.compile(r"@ts-" + "ignore", re.IGNORECASE),
+    re.compile(r"@ts-" + "nocheck", re.IGNORECASE),
+    re.compile(r"eslint-" + "disable", re.IGNORECASE),
+    re.compile(r"biome-" + "ignore", re.IGNORECASE),
+    re.compile(r"nosem" + "grep", re.IGNORECASE),
+    re.compile(r"gitleaks:" + "allow", re.IGNORECASE),
 )
 
 STUB_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -42,8 +43,10 @@ STUB_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 SKIP_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"pytest\.mark\.(?:skip|skipif|xfail)\b"),
+    re.compile(r"\b\w+\.mark\.(?:skip|skipif|xfail)\b"),
     re.compile(r"\bpytest\.(?:skip|xfail)\("),
+    re.compile(r"\bfrom\s+pytest\s+import\b.*\b(?:skip|xfail)\b"),
+    re.compile(r"\bfrom\s+unittest\s+import\b.*\bskip(?:If|Unless)?\b"),
     re.compile(r"@unittest\.skip(?:If|Unless)?\b"),
 )
 
@@ -89,7 +92,7 @@ FORBIDDEN_FILENAME_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"fyers.*\.json$", re.IGNORECASE),
     re.compile(r"credentials", re.IGNORECASE),
     re.compile(r"token.*\.txt$", re.IGNORECASE),
-    re.compile(r"\.(db|sqlite|sqlite3)$", re.IGNORECASE),
+    re.compile(r"\.(?:db|sqlite|sqlite3)(?:-(?:wal|shm|journal))?$", re.IGNORECASE),
 )
 
 UNSAFE_XML_PREFIXES: tuple[str, ...] = (
@@ -274,7 +277,9 @@ def _parse_unified_diff(diff_text: str) -> tuple[list[DiffLine], list[DiffLine],
 def _collect_diff_against_ref(
     base_ref: str,
 ) -> tuple[list[DiffLine], list[DiffLine], list[str], list[str]]:
-    tracked_diff = _run_git(["diff", "--unified=0", base_ref, "--"])
+    tracked_diff = _run_git(
+        ["diff", "--no-renames", "--unified=0", "--end-of-options", base_ref, "--"]
+    )
     if tracked_diff is None:
         raise RuntimeError(f"Failed to diff against {base_ref}")
     added, removed, deleted = _parse_unified_diff(tracked_diff)
@@ -322,6 +327,51 @@ def _is_unsafe_xml_module(module_name: str) -> bool:
     )
 
 
+def _node_touches(node: ast.AST, touched_lines: set[int]) -> bool:
+    start = getattr(node, "lineno", None)
+    if start is None:
+        return False
+    end = getattr(node, "end_lineno", None) or start
+    return any(ln in touched_lines for ln in range(start, end + 1))
+
+
+def _is_pass_or_ellipsis(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.Pass):
+        return True
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and stmt.value.value is Ellipsis
+    )
+
+
+def _collect_import_aliases(
+    tree: ast.AST,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Return (module_alias -> module_name, symbol_alias -> qualified_name)."""
+    mod_aliases: dict[str, str] = {}
+    sym_aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if alias.asname:
+                    mod_aliases[alias.asname] = alias.name
+                else:
+                    mod_aliases[bound] = alias.name if "." not in alias.name else bound
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                qual = f"{mod}.{alias.name}" if mod else alias.name
+                sym_aliases[bound] = qual
+                if mod == "urllib" and alias.name == "request":
+                    mod_aliases[bound] = "urllib.request"
+                elif mod == "http" and alias.name == "client":
+                    mod_aliases[bound] = "http.client"
+    return mod_aliases, sym_aliases
+
+
 def _check_python_ast_rules(
     rel_paths: list[str],
     added_lines_by_file: dict[str, set[int]],
@@ -337,31 +387,29 @@ def _check_python_ast_rules(
         touched_lines = added_lines_by_file[rel]
         is_src = _is_src_python_file(rel)
         is_test_py = _is_any_tests_python_file(rel)
+        mod_aliases, sym_aliases = _collect_import_aliases(tree)
 
         for node in ast.walk(tree):
-            if not is_test_py and isinstance(node, ast.ExceptHandler):
-                if (
+            if (
+                not is_test_py
+                and isinstance(node, ast.ExceptHandler)
+                and node.body
+                and (
                     node.lineno in touched_lines
-                    or (node.body and node.body[0].lineno in touched_lines)
-                ) and len(node.body) == 1:
-                    stmt = node.body[0]
-                    is_pass = isinstance(stmt, ast.Pass)
-                    is_ellipsis = (
-                        isinstance(stmt, ast.Expr)
-                        and isinstance(stmt.value, ast.Constant)
-                        and stmt.value.value is Ellipsis
+                    or any(_node_touches(stmt, touched_lines) for stmt in node.body)
+                )
+                and all(_is_pass_or_ellipsis(stmt) for stmt in node.body)
+            ):
+                findings.append(
+                    Finding(
+                        "unfinished-work",
+                        rel,
+                        f"L{node.lineno}",
+                        "empty except stub (pass/...)",
                     )
-                    if is_pass or is_ellipsis:
-                        findings.append(
-                            Finding(
-                                "unfinished-work",
-                                rel,
-                                f"L{node.lineno}",
-                                "empty except stub (pass/...)",
-                            )
-                        )
+                )
 
-            if is_src and isinstance(node, ast.Call) and node.lineno in touched_lines:
+            if is_src and isinstance(node, ast.Call) and _node_touches(node, touched_lines):
                 if isinstance(node.func, ast.Attribute) and node.func.attr == FORBIDDEN_ATTR_CALL:
                     findings.append(
                         Finding(
@@ -371,8 +419,39 @@ def _check_python_ast_rules(
                             f"disallowed .{FORBIDDEN_ATTR_CALL}() call in src/",
                         )
                     )
+                elif (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id == "getattr"
+                    and len(node.args) >= 2
+                    and isinstance(node.args[1], ast.Constant)
+                    and node.args[1].value == FORBIDDEN_ATTR_CALL
+                ):
+                    findings.append(
+                        Finding(
+                            "no-fillna-fabrication",
+                            rel,
+                            f"L{node.lineno}",
+                            f"disallowed getattr(..., '{FORBIDDEN_ATTR_CALL}') in src/",
+                        )
+                    )
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "import_module"
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                    and _is_unsafe_xml_module(node.args[0].value)
+                ):
+                    findings.append(
+                        Finding(
+                            "unsafe-xml-import",
+                            rel,
+                            f"L{node.lineno}",
+                            f"use defusedxml instead of import_module({node.args[0].value!r})",
+                        )
+                    )
 
-            if is_src and isinstance(node, ast.Import) and node.lineno in touched_lines:
+            if is_src and isinstance(node, ast.Import) and _node_touches(node, touched_lines):
                 for alias in node.names:
                     if _is_unsafe_xml_module(alias.name):
                         findings.append(
@@ -384,13 +463,17 @@ def _check_python_ast_rules(
                             )
                         )
 
-            if is_src and isinstance(node, ast.ImportFrom) and node.lineno in touched_lines:
+            if is_src and isinstance(node, ast.ImportFrom) and _node_touches(node, touched_lines):
                 mod = node.module or ""
-                if _is_unsafe_xml_module(mod) or (
-                    mod == "xml"
-                    and any(
-                        alias.name in {"etree", "dom", "sax", "parsers"} for alias in node.names
+                if (
+                    _is_unsafe_xml_module(mod)
+                    or (
+                        mod == "xml"
+                        and any(
+                            alias.name in {"etree", "dom", "sax", "parsers"} for alias in node.names
+                        )
                     )
+                    or (mod == "lxml" and any(alias.name == "etree" for alias in node.names))
                 ):
                     findings.append(
                         Finding(
@@ -401,9 +484,16 @@ def _check_python_ast_rules(
                         )
                     )
 
-            if is_test_py and isinstance(node, ast.Import) and node.lineno in touched_lines:
+            if is_test_py and isinstance(node, ast.Import) and _node_touches(node, touched_lines):
                 for alias in node.names:
-                    if alias.name == "http.client" or alias.name.startswith("http.client."):
+                    if (
+                        alias.name == "http.client"
+                        or alias.name.startswith("http.client.")
+                        or alias.name == "urllib3"
+                        or alias.name.startswith("urllib3.")
+                        or alias.name == "aiohttp"
+                        or alias.name.startswith("aiohttp.")
+                    ):
                         findings.append(
                             Finding(
                                 "live-network-in-tests",
@@ -413,10 +503,19 @@ def _check_python_ast_rules(
                             )
                         )
 
-            if is_test_py and isinstance(node, ast.ImportFrom) and node.lineno in touched_lines:
+            if (
+                is_test_py
+                and isinstance(node, ast.ImportFrom)
+                and _node_touches(node, touched_lines)
+            ):
                 mod = node.module or ""
-                if mod == "http.client" or (
-                    mod == "http" and any(a.name == "client" for a in node.names)
+                if (
+                    mod == "http.client"
+                    or mod == "urllib3"
+                    or mod.startswith("urllib3.")
+                    or mod == "aiohttp"
+                    or mod.startswith("aiohttp.")
+                    or (mod == "http" and any(a.name == "client" for a in node.names))
                 ):
                     findings.append(
                         Finding(
@@ -436,27 +535,80 @@ def _check_python_ast_rules(
                         )
                     )
 
-            if is_test_py and isinstance(node, ast.Call) and node.lineno in touched_lines:
-                _check_live_network_call_in_test(rel, node, findings)
+            if is_test_py and isinstance(node, ast.Call) and _node_touches(node, touched_lines):
+                _check_live_network_call_in_test(rel, node, mod_aliases, sym_aliases, findings)
+
+
+def _has_non_none_transport(node: ast.Call) -> bool:
+    for kw in node.keywords:
+        if kw.arg == "transport":
+            return not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+    return False
 
 
 def _check_live_network_call_in_test(
     rel: str,
     node: ast.Call,
+    mod_aliases: dict[str, str],
+    sym_aliases: dict[str, str],
     findings: list[Finding],
 ) -> None:
     """Reject unmocked direct HTTP or raw outbound socket calls in tests/."""
     func = node.func
-    if isinstance(func, ast.Name) and func.id == "urlopen":
-        findings.append(
-            Finding(
-                "live-network-in-tests",
-                rel,
-                f"L{node.lineno}",
-                "direct urlopen() forbidden in tests/",
+    if isinstance(func, ast.Name):
+        resolved = sym_aliases.get(func.id, func.id)
+        if resolved in {"urlopen", "urllib.request.urlopen"}:
+            findings.append(
+                Finding(
+                    "live-network-in-tests",
+                    rel,
+                    f"L{node.lineno}",
+                    "direct urlopen() forbidden in tests/",
+                )
             )
-        )
+            return
+        if resolved.startswith("httpx."):
+            attr = resolved.split(".", 1)[1]
+            if attr in DIRECT_HTTP_FUNCS:
+                findings.append(
+                    Finding(
+                        "live-network-in-tests",
+                        rel,
+                        f"L{node.lineno}",
+                        f"direct {resolved}() forbidden in tests/; use httpx.MockTransport",
+                    )
+                )
+            elif attr in {"Client", "AsyncClient"} and not _has_non_none_transport(node):
+                findings.append(
+                    Finding(
+                        "live-network-in-tests",
+                        rel,
+                        f"L{node.lineno}",
+                        f"{resolved}() in tests/ must pass non-None transport=httpx.MockTransport",
+                    )
+                )
+        elif resolved.startswith("requests.") and resolved.split(".", 1)[1] in (
+            DIRECT_HTTP_FUNCS | {"Session"}
+        ):
+            findings.append(
+                Finding(
+                    "live-network-in-tests",
+                    rel,
+                    f"L{node.lineno}",
+                    f"direct {resolved}() forbidden in tests/",
+                )
+            )
+        elif resolved in {"socket.socket", "socket.create_connection"}:
+            findings.append(
+                Finding(
+                    "live-network-in-tests",
+                    rel,
+                    f"L{node.lineno}",
+                    f"direct {resolved}() forbidden in tests/",
+                )
+            )
         return
+
     if not isinstance(func, ast.Attribute) or not isinstance(func.value, ast.Name):
         if (
             isinstance(func, ast.Attribute)
@@ -474,7 +626,8 @@ def _check_live_network_call_in_test(
             )
         return
 
-    owner = func.value.id
+    owner_raw = func.value.id
+    owner = mod_aliases.get(owner_raw, owner_raw)
     attr = func.attr
     if owner == "httpx" and attr in DIRECT_HTTP_FUNCS:
         findings.append(
@@ -486,14 +639,13 @@ def _check_live_network_call_in_test(
             )
         )
     elif owner == "httpx" and attr in {"Client", "AsyncClient"}:
-        has_transport = any(kw.arg == "transport" for kw in node.keywords)
-        if not has_transport:
+        if not _has_non_none_transport(node):
             findings.append(
                 Finding(
                     "live-network-in-tests",
                     rel,
                     f"L{node.lineno}",
-                    f"httpx.{attr}() in tests/ must pass explicit transport=httpx.MockTransport",
+                    f"httpx.{attr}() in tests/ must pass non-None transport=httpx.MockTransport",
                 )
             )
     elif owner == "requests" and attr in (DIRECT_HTTP_FUNCS | {"Session"}):
@@ -505,13 +657,31 @@ def _check_live_network_call_in_test(
                 f"direct requests.{attr}() forbidden in tests/",
             )
         )
-    elif owner == "socket" and attr == "create_connection":
+    elif owner == "urllib.request" and attr == "urlopen":
         findings.append(
             Finding(
                 "live-network-in-tests",
                 rel,
                 f"L{node.lineno}",
-                "direct socket.create_connection() forbidden in tests/",
+                "direct urllib.request.urlopen() forbidden in tests/",
+            )
+        )
+    elif owner == "socket" and attr in {"create_connection", "socket"}:
+        findings.append(
+            Finding(
+                "live-network-in-tests",
+                rel,
+                f"L{node.lineno}",
+                f"direct socket.{attr}() forbidden in tests/",
+            )
+        )
+    elif owner in {"urllib3", "aiohttp"}:
+        findings.append(
+            Finding(
+                "live-network-in-tests",
+                rel,
+                f"L{node.lineno}",
+                f"direct {owner}.{attr}() forbidden in tests/",
             )
         )
 

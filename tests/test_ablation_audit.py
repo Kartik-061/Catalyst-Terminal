@@ -1083,5 +1083,262 @@ def test_event_study_ignores_same_day_earnings_calendar_flag_for_bucketing() -> 
     assert "PRE_EARNINGS_BINARY_RISK" in obs.flag_codes  # preserved for auditability!
 
 
+def test_v1_3_actual_benchmark_span_and_bootstrap_block_size_guard() -> None:
+    from catalyst_terminal.ablation_audit.statistics import circular_block_bootstrap_test
+
+    # C1: Requested 2020..2026 with only 30 actual benchmark days MUST stay SHORT_WINDOW!
+    dates = _trading_days(date(2026, 1, 1), 30)
+    bars = {"AAA": _make_bars("AAA", dates, start_px=100.0, daily_mult=1.001)}
+    bench = BenchmarkSeries(
+        name="MIDCAP 150 TRI",
+        series_type=BenchmarkSeriesType.TRI,
+        bars=tuple(BenchmarkBar(d, close=1000.0 * (1.001**i)) for i, d in enumerate(dates)),
+    )
+    with PitStore(":memory:") as store:
+        rep = run_preregistered_ablation(
+            store=store,
+            bars_by_symbol=bars,
+            benchmark=bench,
+            start_date=date(2020, 1, 1),
+            end_date=date(2026, 12, 31),
+            delistings_included=True,
+            pit_constituents_supplied=True,
+            n_resamples=1000,
+        )
+    assert rep.is_short_window is True
+    assert rep.verdict_tag == VerdictTag.UNVERIFIED_EXPLORATORY
+    assert rep.start_date == dates[0]
+    assert rep.end_date == dates[-1]
+    assert rep.span_calendar_days == (dates[-1] - dates[0]).days
+
+    # C2: block_size >= n must NOT collapse to false-positive p_adj ~ 0.0025
+    res = circular_block_bootstrap_test([0.001] * 19 + [0.002], block_size=20, n_resamples=2000)
+    assert res.raw_p_value == 1.0
+    assert res.p_adj_bonferroni == 1.0
+    assert res.detail == "BLOCK_SIZE_EXCEEDS_SAMPLE"
+
+
+def test_v1_3_portfolio_negative_cash_and_pre_tax_cash_weight_isolation() -> None:
+    d0, d1, d2, d3 = _trading_days(date(2026, 1, 1), 4)
+
+    # A-M1a: crashed full exit (6 @ ₹1 < ₹17.70 DP) must not produce negative cash
+    crash_bars = {
+        "CRASH": (
+            OhlcvBar("CRASH", d0, 15.0, 15.0, 15.0, 15.0, 100.0),
+            OhlcvBar("CRASH", d1, 15.0, 15.0, 15.0, 15.0, 100.0),
+            OhlcvBar("CRASH", d2, 1.0, 1.0, 1.0, 1.0, 100.0),
+        )
+    }
+    crash_res = simulate_portfolio_stress(
+        trading_dates=(d0, d1, d2),
+        bars_by_symbol=crash_bars,
+        rebalance_plans=(
+            RebalancePlan(d0, d1, (("CRASH", 1.0),)),
+            RebalancePlan(d1, d2, ()),
+        ),
+        config=ExecutionFrictionConfig(slippage_bps_one_way=0.0, initial_capital_inr=100.0),
+        multipliers=(1.0,),
+    )[0]
+    assert crash_res.equity_curve[-1].cash_inr >= 0.0
+
+    # A-M1b: partial micro-trim with gain tax pushing net proceeds < ₹0 must skip trim
+    gain_bars = {
+        "GAIN": (
+            OhlcvBar("GAIN", d0, 1.0, 1.0, 1.0, 1.0, 1000.0),
+            OhlcvBar("GAIN", d1, 1.0, 1.0, 1.0, 1.0, 1000.0),
+            OhlcvBar("GAIN", d2, 18.0, 18.0, 18.0, 18.0, 1000.0),
+        )
+    }
+    trim_res = simulate_portfolio_stress(
+        trading_dates=(d0, d1, d2),
+        bars_by_symbol=gain_bars,
+        rebalance_plans=(
+            RebalancePlan(d0, d1, (("GAIN", 1.0),)),
+            RebalancePlan(d1, d2, (("GAIN", 0.99),)),
+        ),
+        config=ExecutionFrictionConfig(slippage_bps_one_way=0.0, initial_capital_inr=100.115),
+        multipliers=(1.0,),
+    )[0]
+    assert trim_res.equity_curve[-1].cash_inr >= 0.0
+    assert trim_res.after_tax.trade_count == 1  # micro-trim skipped!
+
+    # A-M2: pre_tax avg_cash_weight uses pre_curve cash, NOT after_tax cash
+    iso_bars = {
+        "ISO": (
+            OhlcvBar("ISO", d0, 100.0, 100.0, 100.0, 100.0, 1000.0),
+            OhlcvBar("ISO", d1, 100.0, 200.0, 100.0, 200.0, 1000.0),
+            OhlcvBar("ISO", d2, 200.0, 200.0, 200.0, 200.0, 1000.0),
+            OhlcvBar("ISO", d3, 200.0, 200.0, 200.0, 200.0, 1000.0),
+        )
+    }
+    iso_res = simulate_portfolio_stress(
+        trading_dates=(d0, d1, d2, d3),
+        bars_by_symbol=iso_bars,
+        rebalance_plans=(
+            RebalancePlan(d0, d1, (("ISO", 1.0),)),
+            RebalancePlan(d1, d2, ()),
+        ),
+        config=ExecutionFrictionConfig(slippage_bps_one_way=0.0, initial_capital_inr=10_000.0),
+        multipliers=(1.0,),
+    )[0]
+    assert iso_res.pre_tax.avg_cash_weight == pytest.approx(iso_res.after_tax.avg_cash_weight)
+
+    # Unbounded slippage multiplier * bps >= 10_000 rejected
+    with pytest.raises(AblationValidationError, match="slip"):
+        simulate_portfolio_stress(
+            trading_dates=(d0, d1),
+            bars_by_symbol=iso_bars,
+            rebalance_plans=(),
+            config=ExecutionFrictionConfig(slippage_bps_one_way=5000.0),
+            multipliers=(3.0,),
+        )
+
+
+def test_v1_3_event_study_bench_open_none_and_h3_h5_deferral_rescreen() -> None:
+    from catalyst_terminal.nse_client.contracts import ParsedXbrlFiling, XbrlFactRecord
+
+    dates = _trading_days(date(2026, 1, 1), 60)
+    # A-M3: benchmark open=None with +5% overnight gap -> OPEN_TO_T+5 must be None (no fake -5%)
+    rel_utc = _utc(2026, 1, 15, 11, 0, 0)
+    bench_bars = tuple(
+        BenchmarkBar(d, open=None, close=(105.0 if i >= 11 else 100.0))
+        for i, d in enumerate(dates)
+    )
+    bench = BenchmarkSeries("IDX", BenchmarkSeriesType.PRICE_RETURN_ONLY, bench_bars)
+    flat_bars = {
+        "FLAT": tuple(OhlcvBar("FLAT", d, 100.0, 100.0, 100.0, 100.0, 1000.0) for d in dates),
+    }
+    with PitStore(":memory:") as store:
+        store.ingest_integrated_batch(
+            IntegratedFilingsBatch(
+                "FLAT",
+                (
+                    FilingMetadata(
+                        "f1", "FLAT", "Flat", "financials", FilingRevisionType.ORIGINAL,
+                        ConsolidationScope.CONSOLIDATED, date(2025, 12, 31), False,
+                        rel_utc, None, rel_utc, rel_utc, AvailabilitySource.BROADCAST,
+                        None, None, None, False,
+                    ),
+                ),
+                {}, (), 0, (), False,
+            ),
+            ingested_at_utc=rel_utc,
+        )
+        rep_es = run_preregistered_ablation(
+            store=store,
+            bars_by_symbol=flat_bars,
+            benchmark=bench,
+            start_date=dates[0],
+            end_date=dates[-1],
+            n_resamples=1000,
+        )
+    obs = rep_es.event_study.observations[0]
+    assert dict(obs.drift_abnormal_returns)["OPEN_TO_T+5"] is None
+
+    # A-M4: Prior-quarter REVISION before meeting does NOT trigger early entry;
+    # and H5 re-evaluates H1/H2 at post-earnings eff (skipping newly flagged LOW_CFO_TO_PAT RISK).
+    jan_end = date(2026, 1, 30)  # Friday EOM
+    bm_date = date(2026, 2, 5)
+    early_rev_utc = _utc(2026, 2, 2, 4, 30, 0)  # 10:00 IST before bm_date
+    bad_q_utc = _utc(2026, 2, 5, 11, 30, 0)  # 17:00 IST on bm_date
+    ev_bars = {
+        "EVENTCO": tuple(OhlcvBar("EVENTCO", d, 100.0, 100.0, 100.0, 100.0, 1000.0) for d in dates),
+    }
+    bench_full = BenchmarkSeries(
+        "IDX",
+        BenchmarkSeriesType.TRI,
+        tuple(BenchmarkBar(d, open=1000.0, close=1000.0) for d in dates),
+    )
+    bad_xbrl = ParsedXbrlFiling(
+        taxonomy=FilingTaxonomy.INDAS,
+        symbol="EVENTCO",
+        isin="INE000A01001",
+        scrip_code="1",
+        consolidation_scope=ConsolidationScope.CONSOLIDATED,
+        period_start=date(2025, 10, 1),
+        period_end=date(2025, 12, 31),
+        board_meeting_approval_date=bm_date,
+        reporting_quarter="Second quarter",
+        level_of_rounding="Lakhs",
+        audited=False,
+        facts=(
+            XbrlFactRecord(
+                "CashFlowsFromUsedInOperatingActivities",
+                date(2025, 10, 1), date(2025, 12, 31), None, 92,
+                "iso4217:INR", "-5", 10.0, None,
+            ),
+            XbrlFactRecord(
+                "ProfitLossForPeriod",
+                date(2025, 10, 1), date(2025, 12, 31), None, 92,
+                "iso4217:INR", "-5", 1000.0, None,
+            ),
+        ),
+        raw_sha256="b" * 64,
+    )
+    with PitStore(":memory:") as store:
+        store.upsert_securities(
+            (IndexConstituentRecord("EVENTCO", "Event Co", "IT", "EQ", "INE000A01001", "M150"),),
+            updated_at_utc=_utc(2026, 1, 1),
+        )
+        store.upsert_board_meetings(
+            (
+                BoardMeetingRecord(
+                    "EVENTCO", "INE000A01001", "Event Co", bm_date, "Results", "Q3",
+                    _utc(2026, 1, 25, 10, 0, 0), None,
+                ),
+            ),
+            seen_at_utc=_utc(2026, 1, 25, 10, 0, 0),
+        )
+        store.ingest_integrated_batch(
+            IntegratedFilingsBatch(
+                "EVENTCO",
+                (
+                    FilingMetadata(
+                        "old_orig", "EVENTCO", "Event Co", "financials",
+                        FilingRevisionType.ORIGINAL, ConsolidationScope.CONSOLIDATED,
+                        date(2025, 9, 30), False,
+                        _utc(2025, 11, 10, 10, 0, 0), None, None,
+                        _utc(2025, 11, 10, 10, 0, 0), AvailabilitySource.BROADCAST,
+                        None, None, None, False,
+                    ),
+                    FilingMetadata(
+                        "rev_early", "EVENTCO", "Event Co", "financials",
+                        FilingRevisionType.REVISION, ConsolidationScope.CONSOLIDATED,
+                        date(2025, 9, 30), False,
+                        early_rev_utc, None, None, early_rev_utc,
+                        AvailabilitySource.BROADCAST, None, None, None, False,
+                    ),
+                    FilingMetadata(
+                        "bad_q", "EVENTCO", "Event Co", "financials",
+                        FilingRevisionType.ORIGINAL, ConsolidationScope.CONSOLIDATED,
+                        date(2025, 12, 31), False,
+                        bad_q_utc, None, None, bad_q_utc,
+                        AvailabilitySource.BROADCAST, None, None, None, False,
+                    ),
+                ),
+                {"bad_q": bad_xbrl}, (), 0, (), False,
+            ),
+            ingested_at_utc=bad_q_utc,
+        )
+        assert jan_end in dates
+        rep_ev = run_preregistered_ablation(
+            store=store,
+            bars_by_symbol=ev_bars,
+            benchmark=bench_full,
+            start_date=dates[0],
+            end_date=dates[-1],
+            config=ExecutionFrictionConfig(slippage_bps_one_way=0.0),
+            n_resamples=1000,
+        )
+    h3 = next(h for h in rep_ev.hypotheses if h.hypothesis_id == HypothesisId.H3_EVENT_DEFERRAL)
+    h5 = next(h for h in rep_ev.hypotheses if h.hypothesis_id == HypothesisId.H5_FULL_OVERLAY)
+    # H3 must wait until 2026-02-06 (after bm_date=2026-02-05), NOT enter on 2026-02-03!
+    h3_curve = {p.session_date: p.cash_inr for p in h3.stress_results[0].equity_curve}
+    assert h3_curve[date(2026, 2, 3)] == pytest.approx(1_000_000.0)
+    assert h3_curve[date(2026, 2, 6)] < 1_000_000.0
+    # H5 must NOT buy EVENTCO after bad_q triggers LOW_CFO_TO_PAT RISK!
+    assert h5.stress_results[0].deferred_entries == 0
+
+
 
 

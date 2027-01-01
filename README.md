@@ -47,26 +47,26 @@ Buckets: **`CLEAN_INFO = 699`** · **`WATCH = 306`** · **`RISK = 152`**.
 
 | Horizon | `CLEAN_INFO` Mean / Med (Neg %) | `WATCH` Mean / Med (Neg %) | `RISK` Mean / Med (Neg %) | `RISK − CLEAN` (Mean / Med) |
 |---|---:|---:|---:|---:|
-| `T+0` | `-0.05%` / `-0.31%` (`52.8%`) | `-0.03%` / `-0.32%` (`55.6%`) | **`-0.95%` / `-1.10%`** (`64.5%`) | **`-90 bps` / `-79 bps`** |
-| `T+1` | `-0.29%` / `-0.54%` (`56.8%`) | `-0.28%` / `-0.25%` (`53.6%`) | **`-1.43%` / `-1.60%`** (`63.8%`) | **`-114 bps` / `-106 bps`** |
-| `T+5` | `-0.52%` / `-0.78%` (`58.1%`) | `-0.24%` / `-0.59%` (`55.2%`) | **`-1.90%` / `-2.29%`** (`64.5%`) | **`-138 bps` / `-151 bps`** |
-| `OPEN_TO_T+5` | `-0.80%` / `-1.26%` (`60.8%`) | `-0.42%` / `-0.84%` (`58.8%`) | **`-1.54%` / `-2.14%`** (`62.5%`) | **`-74 bps` / `-88 bps`** |
-| `OPEN_TO_T+20` | `-0.62%` / `-1.00%` (`54.8%`) | `-1.41%` / `-2.33%` (`61.3%`) | **`-1.60%` / `-2.70%`** (`61.2%`) | **`-98 bps` / `-170 bps`** |
+| `T+0` | `-0.06%` / `-0.31%` (`52.9%`) | `+0.01%` / `-0.27%` (`54.9%`) | **`-0.98%` / `-1.13%`** (`65.1%`) | **`-92 bps` / `-82 bps`** |
+| `T+1` | `-0.28%` / `-0.54%` (`56.8%`) | `-0.25%` / `-0.25%` (`53.3%`) | **`-1.53%` / `-1.69%`** (`64.5%`) | **`-125 bps` / `-115 bps`** |
+| `T+5` | `-0.51%` / `-0.78%` (`58.1%`) | `-0.22%` / `-0.57%` (`54.9%`) | **`-1.99%` / `-2.29%`** (`65.1%`) | **`-148 bps` / `-151 bps`** |
+| `OPEN_TO_T+5` | `-0.78%` / `-1.23%` (`60.5%`) | `-0.42%` / `-0.90%` (`59.2%`) | **`-1.62%` / `-2.16%`** (`63.2%`) | **`-84 bps` / `-93 bps`** |
+| `OPEN_TO_T+20` | `-0.62%` / `-1.03%` (`54.9%`) | `-1.39%` / `-2.33%` (`61.0%`) | **`-1.66%` / `-2.70%`** (`61.2%`) | **`-104 bps` / `-167 bps`** |
 
 ### 2. Pre-Registered `H0..H5` Ablation (`₹1 Cr`, `15 bps` 1x Slippage, `0.0%` Cash Yield, `n_days = 412`)
 
 | Hypothesis | Pre-Tax Ret | After-Tax Ret (CAGR) | Max DD | Sharpe | Turn | Charges / Tax | `p_adj` | Verdict |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| `H0_BASELINE` | `+12.31%` | **`+10.08%`** (`+5.64%`) | `-13.32%` | **`0.46`** | `0.60x` | `₹46.4k` / `₹220.9k` | — | Reference |
-| `H1_QUALITY` | **`+12.98%`** | `+10.04%` (`+5.62%`) | `-12.90%` | `0.46` | `0.89x` | `₹57.9k` / `₹289.6k` | `1.0000` | **`HYPOTHESIS_REJECTED`** |
-| `H2_GOVERNANCE` | `+11.66%` | `+9.26%` (`+5.19%`) | `-13.05%` | `0.43` | `0.71x` | `₹50.4k` / `₹248.1k` | `1.0000` | **`HYPOTHESIS_REJECTED`** |
+| `H0_BASELINE` | `+12.31%` | `+10.08%` (`+5.64%`) | `-13.32%` | `0.46` | `0.60x` | `₹46.4k` / `₹220.9k` | — | Reference |
+| `H1_QUALITY` | **`+13.03%`** | **`+10.11%`** (`+5.66%`) | `-12.90%` | **`0.47`** | `0.90x` | `₹58.1k` / `₹292.7k` | `1.0000` | **`HYPOTHESIS_REJECTED`** |
+| `H2_GOVERNANCE` | `+11.51%` | `+9.10%` (`+5.11%`) | `-13.05%` | `0.43` | `0.70x` | `₹50.1k` / `₹246.2k` | `1.0000` | **`HYPOTHESIS_REJECTED`** |
 | `H3_EVENT_DEFERRAL` | `+12.17%` | `+10.00%` (`+5.60%`) | `-13.32%` | `0.46` | `0.58x` | `₹43.9k` / `₹214.3k` | `1.0000` | **`HYPOTHESIS_REJECTED`** |
-| `H4_QUALITY_GOVERNANCE` | `+12.11%` | `+8.85%` (`+4.97%`) | `-12.80%` | `0.42` | `1.00x` | `₹61.9k` / `₹319.0k` | `1.0000` | **`HYPOTHESIS_REJECTED`** |
-| `H5_FULL_OVERLAY` | `+11.82%` | `+8.60%` (`+4.83%`) | `-12.80%` | `0.41` | `0.99x` | `₹59.4k` / `₹314.5k` | `1.0000` | **`HYPOTHESIS_REJECTED`** |
+| `H4_QUALITY_GOVERNANCE` | `+12.03%` | `+8.72%` (`+4.90%`) | `-12.80%` | `0.42` | `1.01x` | `₹62.3k` / `₹321.8k` | `1.0000` | **`HYPOTHESIS_REJECTED`** |
+| `H5_FULL_OVERLAY` | `+11.65%` | `+8.45%` (`+4.74%`) | `-12.81%` | `0.41` | `0.99x` | `₹59.4k` / `₹315.1k` | `1.0000` | **`HYPOTHESIS_REJECTED`** |
 
-**Takeaway:** Although `RISK` flags show negative post-release abnormal drift (`-90` to `-170 bps` median vs `CLEAN_INFO`) and `H1_QUALITY` adds **`+67 bps` Pre-Tax** (`+12.98%` vs `+12.31%`), higher monthly turnover (`0.89x` vs `0.60x`) adds **`+₹68.7k` STCG tax** and **`+₹11.4k` charges**, flipping After-Tax returns negative (`+10.04%` vs `+10.08%`, `p_adj = 1.0000`). **Catalyst-Terminal is therefore intentionally deployed as a human-in-the-loop forensic radar paired with [Bigdata.com](https://bigdata.com), never as an automated sell overlay.**
+**Takeaway:** Although `RISK` flags show negative post-release abnormal drift (`-84` to `-167 bps` median vs `CLEAN_INFO`) and `H1_QUALITY` adds **`+72 bps` Pre-Tax** (`+13.03%` vs `+12.31%`), higher monthly turnover (`0.90x` vs `0.60x`) adds **`+₹71.8k` STCG tax** and **`+₹11.7k` charges**, compressing the `1x` After-Tax edge to just **`+3 bps`** (`+10.11%` vs `+10.08%`, `p_adj = 1.0000`) and flipping negative at `2x`/`3x` slippage stress (`+9.59%`/`+9.10%` vs `+9.72%`/`+9.38%`). **Catalyst-Terminal is therefore intentionally deployed as a human-in-the-loop forensic radar paired with [Bigdata.com](https://bigdata.com), never as an automated sell overlay.**
 
-*(V1.2 SQLite covering/composite indexes reduced full `150`-stock ablation runtime from `5m 33s` → `41.2s`, an `8.1×` speedup.)*
+*(V1.2/V1.3 SQLite covering/composite indexes reduced full `150`-stock ablation runtime from `5m 33s` → `49.5s` with V1.3 freshness and post-earnings re-screening enabled.)*
 
 ---
 
@@ -124,7 +124,7 @@ uv run python -W error::RuntimeWarning -m catalyst_terminal.reporter_cli --help
 uv run pytest --cov=src/catalyst_terminal --cov-branch --cov-report=term-missing
 ```
 
-All tests are 100% offline (`MockTransport` + `tmp_path` + autouse socket blocker in `tests/conftest.py`). Latest verified suite: **`140 passed`**, **`90.53%`** branch+line coverage.
+All tests are 100% offline (`MockTransport` + `tmp_path` + autouse socket blocker in `tests/conftest.py`). Latest verified suite: **`169 passed`**, **`90.52%`** branch+line coverage.
 
 ---
 

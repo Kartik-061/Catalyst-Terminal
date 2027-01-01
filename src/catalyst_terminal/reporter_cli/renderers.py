@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 from collections.abc import Sequence
 
 from catalyst_terminal.ablation_audit.contracts import (
@@ -330,6 +331,8 @@ def render_overlay_html(report: OverlayReport) -> str:
     exempt = sum(1 for r in report.rows if r.report.sector_regime != SectorRegime.INDAS_CORPORATE)
 
     banner_parts: list[str] = []
+    sync_err_cnt = 0
+    part_err_cnt = 0
     if report.sync_summary is not None:
         sync_errs = [
             r for r in report.sync_summary.results if r.status == SyncStatus.SYNC_ERROR
@@ -337,6 +340,8 @@ def render_overlay_html(report: OverlayReport) -> str:
         part_errs = [
             r for r in report.sync_summary.results if r.status == SyncStatus.PARTIAL_ERROR
         ]
+        sync_err_cnt = len(sync_errs)
+        part_err_cnt = len(part_errs)
         if sync_errs:
             syms = ", ".join(escape_html(r.symbol) for r in sync_errs)
             banner_parts.append(
@@ -427,6 +432,16 @@ def render_overlay_html(report: OverlayReport) -> str:
             f'<div class="val">{watch_only}</div></div>',
             f'<div class="card"><div class="lbl">Sector Exempt</div>'
             f'<div class="val">{exempt}</div></div>',
+            *(
+                (
+                    f'<div class="card"><div class="lbl">SYNC_ERROR</div>'
+                    f'<div class="val">{sync_err_cnt}</div></div>',
+                    f'<div class="card"><div class="lbl">PARTIAL_ERROR</div>'
+                    f'<div class="val">{part_err_cnt}</div></div>',
+                )
+                if report.sync_summary is not None
+                else ()
+            ),
             "</div>",
             '<div class="controls">',
             '<label>Search <input id="filter-search" type="search" placeholder="Symbol"></label>',
@@ -475,24 +490,39 @@ def format_ablation_terminal(report: AblationAuditReport) -> str:
             f"  Thresholds SHA-256: {report.thresholds_sha256[:16]}... | "
             f"Quarantined Symbols: {len(report.data_integrity.quarantined)}",
             "-" * 124,
-            f"  {'Hypothesis':<23} | {'Verdict':<29} | {'1x Pre':>7} | {'1x Aft':>7} | "
-            f"{'MaxDD':>7} | {'Sharpe':>6} | {'p_adj':>6} | {'n_days':>6}",
+            f"  {'Hypothesis':<23} | {'Mult':>4} | {'Verdict':<29} | {'Pre':>7} | {'Aft':>7} | "
+            f"{'MaxDD':>7} | {'Sharpe':>6} | {'p_adj(1x)':>9} | {'n_days':>6}",
             "-" * 124,
         ]
     )
     for h in report.hypotheses:
-        s1 = h.stress_results[0]
         p_adj = (
             f"{h.bootstrap_vs_baseline_1x.p_adj_bonferroni:.4f}"
             if h.bootstrap_vs_baseline_1x is not None
             else "—"
         )
         n_days = str(h.bootstrap_vs_baseline_1x.n_days) if h.bootstrap_vs_baseline_1x else "—"
-        sharpe_s = f"{s1.after_tax.sharpe:.2f}" if s1.after_tax.sharpe is not None else "N/A"
+        for sr in h.stress_results:
+            sharpe_s = f"{sr.after_tax.sharpe:.2f}" if sr.after_tax.sharpe is not None else "N/A"
+            p_cell = p_adj if math.isclose(sr.slippage_multiplier, 1.0) else f"{p_adj}(1x)"
+            lines.append(
+                f"  {h.hypothesis_id.value:<23} | {sr.slippage_multiplier:.0f}x  | "
+                f"{h.verdict.value:<29} | {_fmt_pct(sr.pre_tax.total_return):>7} | "
+                f"{_fmt_pct(sr.after_tax.total_return):>7} | "
+                f"{_fmt_pct(sr.after_tax.max_drawdown):>7} | {sharpe_s:>6} | "
+                f"{p_cell:>9} | {n_days:>6}"
+            )
+    lines.append("-" * 124)
+    lines.append(f"  EVENT STUDY SUMMARY ({len(report.event_study.observations)} releases)")
+    lines.append(
+        f"  {'Severity':<12} | {'Horizon':<12} | {'N':>5} | {'Mean AR':>8} | "
+        f"{'Med AR':>8} | {'Hit<0':>7}"
+    )
+    for ev in report.event_study.summaries:
         lines.append(
-            f"  {h.hypothesis_id.value:<23} | {h.verdict.value:<29} | "
-            f"{_fmt_pct(s1.pre_tax.total_return):>7} | {_fmt_pct(s1.after_tax.total_return):>7} | "
-            f"{_fmt_pct(s1.after_tax.max_drawdown):>7} | {sharpe_s:>6} | {p_adj:>6} | {n_days:>6}"
+            f"  {ev.severity_bucket:<12} | {ev.horizon:<12} | {ev.n_events:>5} | "
+            f"{_fmt_pct(ev.mean):>8} | {_fmt_pct(ev.median):>8} | "
+            f"{_fmt_pct(ev.hit_rate_negative):>7}"
         )
     lines.append("=" * 124)
     return "\n".join(lines)
@@ -557,6 +587,11 @@ def render_ablation_html(report: AblationAuditReport) -> str:
         boot = h.bootstrap_vs_baseline_1x
         p_adj_s = f"{boot.p_adj_bonferroni:.4f}" if boot is not None else "—"
         for sr in h.stress_results:
+            p_cell = (
+                p_adj_s
+                if (boot is None or math.isclose(sr.slippage_multiplier, 1.0))
+                else f"{p_adj_s} (1x)"
+            )
             hyp_rows.append(
                 "<tr>"
                 f"<td><strong>{escape_html(h.hypothesis_id.value)}</strong></td>"
@@ -567,7 +602,7 @@ def render_ablation_html(report: AblationAuditReport) -> str:
                 f'<td class="num">{escape_html(_fmt_pct(sr.after_tax.total_return))}</td>'
                 f'<td class="num">{escape_html(_fmt_pct(sr.after_tax.max_drawdown))}</td>'
                 f'<td class="num">{escape_html(_fmt_num(sr.after_tax.sharpe, ".2f") or "N/A")}</td>'
-                f'<td class="num">{escape_html(p_adj_s)}</td>'
+                f'<td class="num">{escape_html(p_cell)}</td>'
                 f'<td class="num">{sr.blocked_missing_open_trades}</td>'
                 f'<td class="num">{sr.deferred_entries}</td>'
                 "</tr>"

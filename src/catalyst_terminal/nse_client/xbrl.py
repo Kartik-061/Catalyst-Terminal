@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -38,6 +39,10 @@ class _XmlElement(Protocol):
 _UNIT_INR = "iso4217:INR"
 _UNIT_PER_SHARE = "iso4217:INR/xbrli:shares"
 _UNIT_PURE = "xbrli:pure"
+_CANONICAL_NS_PREFIXES: dict[str, str] = {
+    "http://www.xbrl.org/2003/iso4217": "iso4217",
+    "http://www.xbrl.org/2003/instance": "xbrli",
+}
 
 # Untrusted self-reported ratio tags (e.g. COFORGE DebtEquityRatio=0) are intentionally excluded.
 CURATED_TAG_UNITS: dict[str, str] = {
@@ -125,7 +130,16 @@ def detect_taxonomy(source_url: str | None, local_tags: set[str]) -> FilingTaxon
     return FilingTaxonomy.OTHER
 
 
-def _parse_units(root: _XmlElement) -> dict[str, str]:
+def _canonicalize_measure(raw_measure: str, ns_map: Mapping[str, str]) -> str:
+    if ":" not in raw_measure:
+        return raw_measure
+    prefix, local = raw_measure.split(":", 1)
+    uri = ns_map.get(prefix)
+    canon_prefix = _CANONICAL_NS_PREFIXES.get(uri or "", prefix)
+    return f"{canon_prefix}:{local}"
+
+
+def _parse_units(root: _XmlElement, ns_map: Mapping[str, str]) -> dict[str, str]:
     units: dict[str, str] = {}
     for elem in root.iter():
         if _local_tag(elem.tag) != "unit":
@@ -134,7 +148,7 @@ def _parse_units(root: _XmlElement) -> dict[str, str]:
         if not unit_id:
             continue
         measures = [
-            child.text.strip()
+            _canonicalize_measure(child.text.strip(), ns_map)
             for child in elem.iter()
             if _local_tag(child.tag) == "measure" and child.text and child.text.strip()
         ]
@@ -165,6 +179,8 @@ def _parse_contexts(root: _XmlElement) -> dict[str, _ContextSpan]:
                 end_d = parse_nse_date(child.text)
             elif lt == "instant" and child.text:
                 inst_d = parse_nse_date(child.text)
+        if start_d is not None and end_d is not None and start_d > end_d:
+            continue
         contexts[ctx_id] = _ContextSpan(
             start_date=start_d,
             end_date=end_d,
@@ -214,12 +230,24 @@ def parse_xbrl_filing(
     """Safely parse NSE XBRL XML via defusedxml keeping distinct non-dimensional contexts."""
     if len(xml_bytes) > max_bytes:
         raise ExternalPayloadError(f"XBRL payload size {len(xml_bytes)} exceeds {max_bytes} bytes")
+    ns_map: dict[str, str] = {}
+    root: _XmlElement | None = None
     try:
-        root = DefusedET.fromstring(xml_bytes)
+        for event, payload in DefusedET.iterparse(
+            io.BytesIO(xml_bytes),
+            events=("start-ns", "end"),
+        ):
+            if event == "start-ns":
+                prefix, uri = payload
+                ns_map[str(prefix)] = str(uri)
+            else:
+                root = payload
     except (DefusedXmlException, SyntaxError, ValueError, DefusedET.ParseError) as exc:
         raise ExternalPayloadError(f"Unsafe or malformed XBRL XML: {exc}") from exc
+    if root is None:
+        raise ExternalPayloadError("Empty XBRL XML document")
 
-    units = _parse_units(root)
+    units = _parse_units(root, ns_map)
     contexts = _parse_contexts(root)
 
     local_tags: set[str] = set()

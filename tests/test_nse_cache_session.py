@@ -339,3 +339,69 @@ def test_session_reset_rotates_owned_and_clears_injected_cookies(
         assert "nsit" not in injected.cookies
     finally:
         injected.close()
+
+
+def test_session_streams_gzip_bomb_and_caps_get_text() -> None:
+    import gzip
+
+    bomb_bytes = gzip.compress(b"A" * 500_000)
+    assert len(bomb_bytes) < 5_000
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "bomb" in str(req.url):
+            return httpx.Response(
+                200,
+                content=bomb_bytes,
+                headers={
+                    "Content-Encoding": "gzip",
+                    "Content-Length": str(len(bomb_bytes)),
+                },
+            )
+        if "badcl" in str(req.url):
+            return httpx.Response(200, content=b"<xbrl/>", headers={"Content-Length": "abc"})
+        if "bigtext" in str(req.url):
+            return httpx.Response(200, content=b"Z" * 200_000)
+        return httpx.Response(200, content=b"<xbrl/>")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        sess = NseHttpSession(
+            http_client=client,
+            min_request_interval_seconds=0.0,
+            max_xbrl_bytes=50_000,
+            warm_cookies=False,
+        )
+        with pytest.raises(NseFetchError, match="exceeds"):
+            sess.fetch_xbrl_bytes("https://nsearchives.nseindia.in/corporate/xbrl/bomb.xml")
+        assert sess.fetch_xbrl_bytes(
+            "https://nsearchives.nseindia.in/corporate/xbrl/badcl.xml"
+        ) == b"<xbrl/>"
+        sess_small_text = NseHttpSession(
+            http_client=client,
+            min_request_interval_seconds=0.0,
+            max_text_bytes=50_000,
+            warm_cookies=False,
+        )
+        with pytest.raises(NseFetchError, match="exceeds"):
+            sess_small_text.get_text("https://www.nseindia.com/api/bigtext")
+
+
+def test_disk_cache_handles_naive_meta_and_invalid_utf8(tmp_path: Path) -> None:
+    import hashlib
+    import json
+
+    cache = DiskResponseCache(root=tmp_path / "cache")
+    cache.put_text("naive_k", "hello")
+    meta_files = list((tmp_path / "cache" / "responses").glob("*.meta.json"))
+    meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
+    meta["cached_at_utc"] = "2026-12-31T10:00:00"
+    meta_files[0].write_text(json.dumps(meta), encoding="utf-8")
+    assert cache.get_text("naive_k", ttl_seconds=3600) is None
+
+    cache.put_text("bad_utf8", "hello")
+    body_path, meta_path = cache._response_paths("bad_utf8")
+    raw = b"\xff\xfe"
+    body_path.write_bytes(raw)
+    meta2 = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta2["sha256"] = hashlib.sha256(raw).hexdigest()
+    meta_path.write_text(json.dumps(meta2), encoding="utf-8")
+    assert cache.get_text("bad_utf8", ttl_seconds=3600) is None

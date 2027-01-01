@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import sqlite3
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
@@ -27,6 +28,13 @@ class PitStoreSchemaError(PitStoreError):
     """Raised when an existing database has an incompatible future or corrupt schema version."""
 
 
+STORE_BACKEND_ERRORS: tuple[type[BaseException], ...] = (PitStoreError, sqlite3.Error)
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
 def validate_db_path(raw_path: Path | str) -> tuple[str, bool]:
     """Validate SQLite target path (':memory:' or symlink-free file path)."""
     raw_str = str(raw_path)
@@ -37,9 +45,14 @@ def validate_db_path(raw_path: Path | str) -> tuple[str, bool]:
     path = Path(raw_str) if isinstance(raw_path, str) else raw_path
     if not path.parts or path.name in {"", ".", ".."}:
         raise PitStoreValidationError(f"Invalid SQLite database path: {raw_path!r}")
-    for candidate in (path, *path.parents):
-        if candidate.is_symlink():
+    abs_path = Path(os.path.abspath(path))
+    for candidate in (abs_path, *abs_path.parents):
+        if _is_link_or_junction(candidate):
             raise PitStoreValidationError(f"Refusing symlink DB path or ancestor: {candidate}")
+    for sidecar_suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(f"{abs_path}{sidecar_suffix}")
+        if _is_link_or_junction(sidecar):
+            raise PitStoreValidationError(f"Refusing symlink DB sidecar: {sidecar}")
     if path.exists() and path.is_dir():
         raise PitStoreValidationError(f"SQLite path points to a directory: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -260,6 +273,7 @@ _DDL_STATEMENTS: tuple[str, ...] = (
     CREATE TABLE IF NOT EXISTS pledges (
         pledge_key TEXT PRIMARY KEY,
         symbol TEXT,
+        symbol_source TEXT,
         isin TEXT,
         company_name TEXT NOT NULL,
         normalized_company_name TEXT NOT NULL,
@@ -289,6 +303,7 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         shares_acquired REAL,
         shares_sold REAL,
         pct_acquired REAL,
+        pct_sold REAL,
         pct_after REAL,
         reported_ts_utc TEXT
     )
@@ -336,6 +351,18 @@ _DDL_STATEMENTS: tuple[str, ...] = (
 )
 
 
+def _ensure_additive_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently add V1.3 non-breaking columns to existing V1 databases."""
+    additions: tuple[tuple[str, str, str], ...] = (
+        ("pledges", "symbol_source", "TEXT"),
+        ("sast_filings", "pct_sold", "REAL"),
+    )
+    for table, col, col_type in additions:
+        cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if col not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}")
+
+
 def initialize_schema(conn: sqlite3.Connection, *, is_memory: bool) -> str:
     """Configure WAL/FK PRAGMAs, run idempotent DDL, and validate schema_version."""
     conn.execute("PRAGMA foreign_keys=ON;")
@@ -350,6 +377,7 @@ def initialize_schema(conn: sqlite3.Connection, *, is_memory: bool) -> str:
     try:
         for ddl in _DDL_STATEMENTS:
             conn.execute(ddl)
+        _ensure_additive_columns(conn)
         existing = conn.execute(
             "SELECT value FROM schema_meta WHERE key = ?",
             ("schema_version",),
@@ -370,7 +398,8 @@ def initialize_schema(conn: sqlite3.Connection, *, is_memory: bool) -> str:
                     f"Database schema_version {stored_ver} is newer than supported {SCHEMA_VERSION}"
                 )
         conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
     return journal_mode

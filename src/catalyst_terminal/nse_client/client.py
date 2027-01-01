@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from collections.abc import Set as AbstractSet
 from types import MappingProxyType
-from typing import Self
+from typing import Self, TypeVar
 from urllib.parse import quote
 
 from catalyst_terminal.nse_client.cache import DiskResponseCache
@@ -23,6 +24,7 @@ from catalyst_terminal.nse_client.contracts import (
     IndexConstituentRecord,
     IntegratedFilingsBatch,
     NseFetchError,
+    NseValidationError,
     ParsedXbrlFiling,
     PitInsiderRecord,
     PledgeRecord,
@@ -78,6 +80,9 @@ INDEX_CSV_URLS = MappingProxyType(
 )
 
 
+_T = TypeVar("_T")
+
+
 class NseDisclosuresClient:
     """Zero-key NSE disclosures client with TTL response cache and seq_id/URL XBRL dedup."""
 
@@ -108,23 +113,25 @@ class NseDisclosuresClient:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def _get_cached_text(
+    def _get_cached_parsed(
         self,
         url: str,
         *,
         cache_key: str,
         ttl_seconds: float,
         referer: str,
+        parser: Callable[[str], _T],
         warmup_url: str = NSE_DEFAULT_WARMUP_URL,
         force_refresh: bool = False,
-    ) -> str:
+    ) -> _T:
         if not force_refresh:
             hit = self.cache.get_text(cache_key, ttl_seconds=ttl_seconds)
             if hit is not None:
-                return hit
+                return parser(hit)
         text = self.session.get_text(url, referer=referer, warmup_url=warmup_url)
+        parsed = parser(text)
         self.cache.put_text(cache_key, text)
-        return text
+        return parsed
 
     def _fetch_and_parse_xbrl(self, filing: FilingMetadata) -> ParsedXbrlFiling | None:
         if filing.xbrl_url is None:
@@ -161,6 +168,7 @@ class NseDisclosuresClient:
         encoded = quote(norm_sym, safe="")
 
         collected: list[FilingMetadata] = []
+        seen_seq_ids: set[str] = set()
         warnings: list[str] = []
         truncated = False
         total_expected: int | None = None
@@ -170,18 +178,23 @@ class NseDisclosuresClient:
                 f"{_BASE}/api/integrated-filing-results"
                 f"?index=equities&symbol={encoded}&page={page}&size={self.page_size}"
             )
-            raw = self._get_cached_text(
+            page_rows, total_count = self._get_cached_parsed(
                 url,
                 cache_key=f"integrated:{norm_sym}:p{page}:s{self.page_size}",
                 ttl_seconds=self.json_ttl_seconds,
                 referer=_REF_FILINGS,
+                parser=lambda raw: parse_integrated_filings(raw, default_symbol=norm_sym),
                 force_refresh=force_refresh,
             )
-            page_rows, total_count = parse_integrated_filings(raw, default_symbol=norm_sym)
             total_expected = total_count
             if total_count == 0 or not page_rows:
                 break
-            collected.extend(page_rows)
+            fresh_rows = [row for row in page_rows if row.seq_id not in seen_seq_ids]
+            if not fresh_rows:
+                break
+            for row in fresh_rows:
+                seen_seq_ids.add(row.seq_id)
+                collected.append(row)
             if len(collected) >= total_count:
                 break
         else:
@@ -204,7 +217,7 @@ class NseDisclosuresClient:
                     continue
                 try:
                     parsed = self._fetch_and_parse_xbrl(filing)
-                except (ExternalPayloadError, NseFetchError) as exc:
+                except (ExternalPayloadError, NseFetchError, NseValidationError) as exc:
                     warnings.append(f"xbrl({filing.seq_id}): {type(exc).__name__}: {exc}")
                     continue
                 if parsed is not None:
@@ -218,14 +231,14 @@ class NseDisclosuresClient:
                     f"{_BASE}/api/corporates-financial-results"
                     f"?index=equities&symbol={encoded}&period={period}"
                 )
-                leg_raw = self._get_cached_text(
+                kept, dropped = self._get_cached_parsed(
                     leg_url,
                     cache_key=f"legacy:{norm_sym}:{period}",
                     ttl_seconds=self.json_ttl_seconds,
                     referer=_REF_FILINGS,
+                    parser=lambda raw: parse_legacy_financial_results(raw, default_symbol=norm_sym),
                     force_refresh=force_refresh,
                 )
-                kept, dropped = parse_legacy_financial_results(leg_raw, default_symbol=norm_sym)
                 legacy_rows.extend(kept)
                 dropped_legacy += dropped
 
@@ -253,15 +266,15 @@ class NseDisclosuresClient:
             f"{_BASE}/api/NextApi/apiClient/GetQuoteApi"
             f"?functionName=getSymbolData&marketType=N&series=EQ&symbol={encoded}"
         )
-        raw = self._get_cached_text(
+        return self._get_cached_parsed(
             url,
             cache_key=f"quote_meta:{norm_sym}",
             ttl_seconds=self.json_ttl_seconds,
             referer=warmup,
             warmup_url=warmup,
+            parser=parse_nextapi_quote_metadata,
             force_refresh=force_refresh,
         )
-        return parse_nextapi_quote_metadata(raw)
 
     def fetch_financial_status(
         self,
@@ -277,15 +290,15 @@ class NseDisclosuresClient:
             f"{_BASE}/api/NextApi/apiClient/GetQuoteApi"
             f"?functionName=getFinancialStatus&symbol={encoded}"
         )
-        raw = self._get_cached_text(
+        return self._get_cached_parsed(
             url,
             cache_key=f"fin_status:{norm_sym}",
             ttl_seconds=self.json_ttl_seconds,
             referer=warmup,
             warmup_url=warmup,
+            parser=lambda raw: parse_nextapi_financial_status(raw, symbol=norm_sym),
             force_refresh=force_refresh,
         )
-        return parse_nextapi_financial_status(raw, symbol=norm_sym)
 
     def fetch_announcements(
         self,
@@ -297,14 +310,14 @@ class NseDisclosuresClient:
         norm_sym = normalize_nse_symbol(symbol)
         encoded = quote(norm_sym, safe="")
         url = f"{_BASE}/api/corporate-announcements?index=equities&symbol={encoded}"
-        raw = self._get_cached_text(
+        return self._get_cached_parsed(
             url,
             cache_key=f"announcements:{norm_sym}",
             ttl_seconds=self.json_ttl_seconds,
             referer=_REF_ANNOUNCEMENTS,
+            parser=lambda raw: parse_corporate_announcements(raw, default_symbol=norm_sym),
             force_refresh=force_refresh,
         )
-        return parse_corporate_announcements(raw, default_symbol=norm_sym)
 
     def fetch_board_meetings(
         self,
@@ -316,14 +329,14 @@ class NseDisclosuresClient:
         norm_sym = normalize_nse_symbol(symbol)
         encoded = quote(norm_sym, safe="")
         url = f"{_BASE}/api/corporate-board-meetings?index=equities&symbol={encoded}"
-        raw = self._get_cached_text(
+        return self._get_cached_parsed(
             url,
             cache_key=f"board_meetings:{norm_sym}",
             ttl_seconds=self.json_ttl_seconds,
             referer=_REF_BOARD_MEETINGS,
+            parser=lambda raw: parse_board_meetings(raw, default_symbol=norm_sym),
             force_refresh=force_refresh,
         )
-        return parse_board_meetings(raw, default_symbol=norm_sym)
 
     def fetch_event_calendar(
         self,
@@ -332,14 +345,14 @@ class NseDisclosuresClient:
     ) -> tuple[EventCalendarRecord, ...]:
         """Fetch market-wide upcoming NSE event calendar."""
         url = f"{_BASE}/api/event-calendar"
-        raw = self._get_cached_text(
+        return self._get_cached_parsed(
             url,
             cache_key="event_calendar:all",
             ttl_seconds=self.json_ttl_seconds,
             referer=_REF_EVENT_CALENDAR,
+            parser=parse_event_calendar,
             force_refresh=force_refresh,
         )
-        return parse_event_calendar(raw)
 
     def fetch_corporate_actions(
         self,
@@ -351,14 +364,14 @@ class NseDisclosuresClient:
         norm_sym = normalize_nse_symbol(symbol)
         encoded = quote(norm_sym, safe="")
         url = f"{_BASE}/api/corporates-corporateActions?index=equities&symbol={encoded}"
-        raw = self._get_cached_text(
+        return self._get_cached_parsed(
             url,
             cache_key=f"corp_actions:{norm_sym}",
             ttl_seconds=self.json_ttl_seconds,
             referer=_REF_ACTIONS,
+            parser=lambda raw: parse_corporate_actions(raw, default_symbol=norm_sym),
             force_refresh=force_refresh,
         )
-        return parse_corporate_actions(raw, default_symbol=norm_sym)
 
     def fetch_shareholding_master(
         self,
@@ -370,14 +383,14 @@ class NseDisclosuresClient:
         norm_sym = normalize_nse_symbol(symbol)
         encoded = quote(norm_sym, safe="")
         url = f"{_BASE}/api/corporate-share-holdings-master?index=equities&symbol={encoded}"
-        raw = self._get_cached_text(
+        return self._get_cached_parsed(
             url,
             cache_key=f"shp:{norm_sym}",
             ttl_seconds=self.json_ttl_seconds,
             referer=_REF_SHP,
+            parser=lambda raw: parse_shareholding_master(raw, default_symbol=norm_sym),
             force_refresh=force_refresh,
         )
-        return parse_shareholding_master(raw, default_symbol=norm_sym)
 
     def fetch_pledge_data(
         self,
@@ -396,14 +409,14 @@ class NseDisclosuresClient:
             url = f"{_BASE}/api/corporate-pledgedata?index=equities&symbol={encoded}"
             cache_key = f"pledge:{norm_sym}"
             default_sym = norm_sym
-        raw = self._get_cached_text(
+        return self._get_cached_parsed(
             url,
             cache_key=cache_key,
             ttl_seconds=self.json_ttl_seconds,
             referer=_REF_PLEDGE,
+            parser=lambda raw: parse_pledge_data(raw, default_symbol=default_sym),
             force_refresh=force_refresh,
         )
-        return parse_pledge_data(raw, default_symbol=default_sym)
 
     def fetch_sast_reg29(
         self,
@@ -415,14 +428,14 @@ class NseDisclosuresClient:
         norm_sym = normalize_nse_symbol(symbol)
         encoded = quote(norm_sym, safe="")
         url = f"{_BASE}/api/corporate-sast-reg29?index=equities&symbol={encoded}"
-        raw = self._get_cached_text(
+        return self._get_cached_parsed(
             url,
             cache_key=f"sast:{norm_sym}",
             ttl_seconds=self.json_ttl_seconds,
             referer=_REF_SAST,
+            parser=lambda raw: parse_sast_reg29(raw, default_symbol=norm_sym),
             force_refresh=force_refresh,
         )
-        return parse_sast_reg29(raw, default_symbol=norm_sym)
 
     def fetch_pit_insider(
         self,
@@ -434,14 +447,14 @@ class NseDisclosuresClient:
         norm_sym = normalize_nse_symbol(symbol)
         encoded = quote(norm_sym, safe="")
         url = f"{_BASE}/api/corporates-pit?index=equities&symbol={encoded}"
-        raw = self._get_cached_text(
+        return self._get_cached_parsed(
             url,
             cache_key=f"pit:{norm_sym}",
             ttl_seconds=self.json_ttl_seconds,
             referer=_REF_PIT,
+            parser=lambda raw: parse_pit_insider(raw, default_symbol=norm_sym),
             force_refresh=force_refresh,
         )
-        return parse_pit_insider(raw, default_symbol=norm_sym)
 
     def fetch_index_constituents(
         self,
@@ -455,12 +468,12 @@ class NseDisclosuresClient:
             valid = ", ".join(sorted(INDEX_CSV_URLS))
             raise ValueError(f"Unknown NSE index key {index_key!r}; expected one of: {valid}")
         index_name, url = entry
-        raw = self._get_cached_text(
+        return self._get_cached_parsed(
             url,
             cache_key=f"index_csv:{index_key.strip().lower()}",
             ttl_seconds=self.index_csv_ttl_seconds,
             referer=f"{_BASE}/",
             warmup_url=_REF_FILINGS,
+            parser=lambda raw: parse_index_constituents_csv(raw, index_name=index_name),
             force_refresh=force_refresh,
         )
-        return parse_index_constituents_csv(raw, index_name=index_name)

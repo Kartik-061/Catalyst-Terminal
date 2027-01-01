@@ -988,3 +988,339 @@ def test_read_indexes_added_idempotently_and_used_by_announcements_query(tmp_pat
         assert "idx_announcements_lookup" in plan_text
     finally:
         conn.close()
+
+
+def test_conflicting_raw_sha256_rejected_without_mixing_xbrl_facts() -> None:
+    from catalyst_terminal.nse_client.contracts import (
+        FilingTaxonomy,
+        ParsedXbrlFiling,
+        XbrlFactRecord,
+    )
+
+    filing = _make_filing(
+        seq_id="208716",
+        symbol="COFORGE",
+        avail_utc=_utc(2026, 10, 23, 16, 0, 0),
+    )
+    xbrl_a = ParsedXbrlFiling(
+        taxonomy=FilingTaxonomy.INDAS,
+        symbol="COFORGE",
+        isin="INE591G01025",
+        scrip_code="532541",
+        consolidation_scope=ConsolidationScope.CONSOLIDATED,
+        period_start=date(2026, 4, 1),
+        period_end=date(2026, 9, 30),
+        board_meeting_approval_date=date(2026, 10, 23),
+        reporting_quarter="Second quarter",
+        level_of_rounding="Millions",
+        audited=False,
+        facts=(
+            XbrlFactRecord(
+                tag="RevenueFromOperations",
+                period_start=date(2026, 4, 1),
+                period_end=date(2026, 9, 30),
+                instant=None,
+                duration_days=183,
+                unit="iso4217:INR",
+                decimals="-6",
+                numeric_value=100.0,
+                text_value=None,
+            ),
+        ),
+        raw_sha256="1" * 64,
+    )
+    xbrl_b = ParsedXbrlFiling(
+        taxonomy=FilingTaxonomy.INDAS,
+        symbol="COFORGE",
+        isin="INE591G01025",
+        scrip_code="532541",
+        consolidation_scope=ConsolidationScope.CONSOLIDATED,
+        period_start=date(2026, 4, 1),
+        period_end=date(2026, 9, 30),
+        board_meeting_approval_date=date(2026, 10, 23),
+        reporting_quarter="Second quarter",
+        level_of_rounding="Millions",
+        audited=False,
+        facts=(
+            XbrlFactRecord(
+                tag="Assets",
+                period_start=None,
+                period_end=None,
+                instant=date(2026, 9, 30),
+                duration_days=None,
+                unit="iso4217:INR",
+                decimals="-6",
+                numeric_value=555.0,
+                text_value=None,
+            ),
+        ),
+        raw_sha256="2" * 64,
+    )
+    with PitStore(":memory:") as store:
+        store.ingest_integrated_batch(
+            IntegratedFilingsBatch(
+                symbol="COFORGE",
+                filings=(filing,),
+                parsed_xbrl_by_seq_id={"208716": xbrl_a},
+                legacy_filings=(),
+                dropped_legacy_count=0,
+                warnings=(),
+                truncated=False,
+            ),
+            ingested_at_utc=_utc(2026, 12, 31, 10, 0, 0),
+        )
+        with pytest.raises(PitStoreValidationError, match="raw_sha256"):
+            store.ingest_integrated_batch(
+                IntegratedFilingsBatch(
+                    symbol="COFORGE",
+                    filings=(filing,),
+                    parsed_xbrl_by_seq_id={"208716": xbrl_b},
+                    legacy_filings=(),
+                    dropped_legacy_count=0,
+                    warnings=(),
+                    truncated=False,
+                ),
+                ingested_at_utc=_utc(2026, 12, 31, 11, 0, 0),
+            )
+        snap = store.query_as_of("COFORGE", _utc(2026, 12, 31, 12, 0, 0))
+        assert [f.tag for f in snap.filings[0].facts] == ["RevenueFromOperations"]
+
+
+def test_pledge_explicit_symbol_preserved_and_colliding_companies_distinct() -> None:
+    from catalyst_terminal.nse_client.contracts import IndexConstituentRecord
+
+    sec1 = IndexConstituentRecord("ALPHA1", "Alpha Limited", "IT", "EQ", "INE000A01001", "M150")
+    sec2 = IndexConstituentRecord("ALPHA2", "Alpha Pvt. Ltd.", "IT", "EQ", "INE000A01002", "M150")
+    p1 = PledgeRecord(
+        company_name="Alpha Limited",
+        shp_date=date(2026, 9, 30),
+        broadcast_ts_utc=_utc(2026, 10, 20, 10, 0, 0),
+        tot_issued_shares=100,
+        tot_promoter_holding=50,
+        perc_promoter_holding=50.0,
+        perc_promoter_shares_pledged=10.0,
+        num_shares_pledged=5,
+        perc_total_shares_pledged=5.0,
+        symbol="ALPHA1",
+        isin="INE000A01001",
+        normalized_company_name="ALPHA",
+    )
+    p2 = PledgeRecord(
+        company_name="Alpha Pvt. Ltd.",
+        shp_date=date(2026, 9, 30),
+        broadcast_ts_utc=_utc(2026, 10, 20, 10, 0, 0),
+        tot_issued_shares=100,
+        tot_promoter_holding=50,
+        perc_promoter_holding=50.0,
+        perc_promoter_shares_pledged=40.0,
+        num_shares_pledged=20,
+        perc_total_shares_pledged=20.0,
+        symbol="ALPHA2",
+        isin="INE000A01002",
+        normalized_company_name="ALPHA",
+    )
+    with PitStore(":memory:") as store:
+        store.upsert_pledges((p1, p2))
+        store.upsert_securities((sec1, sec2), updated_at_utc=_utc(2026, 12, 31, 10, 0, 0))
+        snap1 = store.query_as_of("ALPHA1", _utc(2026, 12, 31, 12, 0, 0))
+        snap2 = store.query_as_of("ALPHA2", _utc(2026, 12, 31, 12, 0, 0))
+        assert snap1.latest_pledge is not None
+        assert snap1.latest_pledge.symbol == "ALPHA1"
+        assert snap1.latest_pledge.perc_promoter_shares_pledged == pytest.approx(10.0)
+        assert snap2.latest_pledge is not None
+        assert snap2.latest_pledge.symbol == "ALPHA2"
+        assert snap2.latest_pledge.perc_promoter_shares_pledged == pytest.approx(40.0)
+
+
+def test_pit_store_upgrade_preserves_scope_aliases_corp_actions_sast_and_prior_pledge() -> None:
+    from catalyst_terminal.nse_client.contracts import (
+        AnnouncementRecord,
+        CorporateActionRecord,
+        FilingTaxonomy,
+        IndexConstituentRecord,
+        ParsedXbrlFiling,
+        QuoteMetadataRecord,
+        SastRecord,
+    )
+    from catalyst_terminal.pit_store.queries import _parse_opt_iso_dt
+
+    # 1. Upgrade with UNKNOWN scope preserves existing CONSOLIDATED
+    meta_filing = _make_filing(
+        seq_id="UPG1",
+        symbol="COFORGE",
+        scope=ConsolidationScope.CONSOLIDATED,
+        avail_utc=_utc(2026, 10, 23, 16, 0, 0),
+    )
+    xbrl_unk = ParsedXbrlFiling(
+        taxonomy=FilingTaxonomy.OTHER,
+        symbol="COFORGE",
+        isin="INE591G01025",
+        scrip_code="532541",
+        consolidation_scope=ConsolidationScope.UNKNOWN,
+        period_start=date(2026, 4, 1),
+        period_end=date(2026, 9, 30),
+        board_meeting_approval_date=date(2026, 10, 23),
+        reporting_quarter="Second quarter",
+        level_of_rounding="Millions",
+        audited=False,
+        facts=(),
+        raw_sha256="a" * 64,
+    )
+    # 2. Prior pledge ignores late re-broadcast of older shp_date
+    p_old_rebroadcast = PledgeRecord(
+        company_name="Marico Limited",
+        shp_date=date(2026, 6, 30),
+        broadcast_ts_utc=_utc(2026, 12, 20, 10, 0, 0),
+        tot_issued_shares=100,
+        tot_promoter_holding=50,
+        perc_promoter_holding=50.0,
+        perc_promoter_shares_pledged=2.0,
+        num_shares_pledged=1,
+        perc_total_shares_pledged=1.0,
+        symbol="MARICO",
+        normalized_company_name="MARICO",
+    )
+    p_new = PledgeRecord(
+        company_name="Marico Limited",
+        shp_date=date(2026, 9, 30),
+        broadcast_ts_utc=_utc(2026, 10, 20, 10, 0, 0),
+        tot_issued_shares=100,
+        tot_promoter_holding=50,
+        perc_promoter_holding=50.0,
+        perc_promoter_shares_pledged=5.0,
+        num_shares_pledged=2,
+        perc_total_shares_pledged=2.5,
+        symbol="MARICO",
+        normalized_company_name="MARICO",
+    )
+    with PitStore(":memory:") as store:
+        store.ingest_integrated_batch(
+            IntegratedFilingsBatch(
+                symbol="COFORGE",
+                filings=(meta_filing,),
+                parsed_xbrl_by_seq_id={},
+                legacy_filings=(),
+                dropped_legacy_count=0,
+                warnings=(),
+                truncated=False,
+            ),
+            ingested_at_utc=_utc(2026, 12, 31, 10, 0, 0),
+        )
+        store.ingest_integrated_batch(
+            IntegratedFilingsBatch(
+                symbol="COFORGE",
+                filings=(meta_filing,),
+                parsed_xbrl_by_seq_id={"UPG1": xbrl_unk},
+                legacy_filings=(),
+                dropped_legacy_count=0,
+                warnings=(),
+                truncated=False,
+            ),
+            ingested_at_utc=_utc(2026, 12, 31, 11, 0, 0),
+        )
+        snap = store.query_as_of("COFORGE", _utc(2026, 12, 31, 12, 0, 0))
+        assert len(snap.filings) == 1
+        assert snap.filings[0].consolidation_scope == ConsolidationScope.CONSOLIDATED
+
+        # ISIN alias monotonic last_seen_utc and authoritative source preservation
+        store.upsert_quote_metadata(
+            QuoteMetadataRecord("COFORGE", "Coforge Ltd", "INE591G01025", 100.0, None),
+            seen_at_utc=_utc(2026, 12, 31, 11, 30, 0),
+        )
+        store.upsert_announcements(
+            (
+                AnnouncementRecord(
+                    seq_id="ANN1",
+                    symbol="COFORGE",
+                    isin="INE591G01025",
+                    company_name="Coforge Ltd",
+                    desc="Info",
+                    text="Info",
+                    announcement_ts_utc=_utc(2026, 12, 31, 9, 0, 0),
+                    exchange_diss_ts_utc=_utc(2026, 12, 31, 9, 0, 0),
+                    attachment_url=None,
+                    has_xbrl=False,
+                ),
+            ),
+            seen_at_utc=_utc(2026, 12, 31, 9, 0, 0),
+        )
+        store.upsert_securities(
+            (
+                IndexConstituentRecord(
+                    "COFORGE", "Coforge Ltd", "IT", "EQ", "INE591G01017", "M150"
+                ),
+            ),
+            updated_at_utc=_utc(2026, 12, 31, 9, 30, 0),
+        )
+        aliases = {a.isin: a for a in store.get_isin_aliases("COFORGE")}
+        assert aliases["INE591G01025"].source == "quote_meta"
+        assert aliases["INE591G01025"].last_seen_utc == _utc(2026, 12, 31, 11, 30, 0)
+        assert aliases["INE591G01025"].is_current is True
+
+        # Corporate action backfills broadcast_ts_utc when previously NULL
+        ca_null = CorporateActionRecord(
+            "COFORGE", "INE591G01025", "Coforge", "Div", date(2026, 8, 3), date(2026, 8, 3), 2.0,
+            None,
+        )
+        ca_ts = CorporateActionRecord(
+            "COFORGE", "INE591G01025", "Coforge", "Div", date(2026, 8, 3), date(2026, 8, 3), 2.0,
+            _utc(2026, 7, 25, 10, 0, 0),
+        )
+        store.upsert_corporate_actions((ca_null,))
+        store.upsert_corporate_actions((ca_ts,))
+        snap_ca = store.query_as_of("COFORGE", _utc(2026, 12, 31, 12, 0, 0))
+        assert len(snap_ca.corporate_actions) == 1
+
+        # SAST pct_sold round-trip
+        store.upsert_sast(
+            (
+                SastRecord(
+                    application_no="SAST1",
+                    symbol="COFORGE",
+                    acquirer_name="LIC",
+                    promoter_type="N",
+                    acq_sale_type="Sale",
+                    acquisition_mode="Market Sale",
+                    reg_type="29(2)",
+                    shares_acquired=None,
+                    shares_sold=1000.0,
+                    pct_acquired=None,
+                    pct_after=3.0,
+                    reported_ts_utc=_utc(2026, 11, 1, 10, 0, 0),
+                    pct_sold=2.0,
+                ),
+            )
+        )
+        snap_sast = store.query_as_of("COFORGE", _utc(2026, 12, 31, 12, 0, 0))
+        assert snap_sast.sast_filings[0].pct_sold == pytest.approx(2.0)
+
+        # Prior pledge uses shp_date ordering
+        store.upsert_pledges((p_old_rebroadcast, p_new))
+        snap_m = store.query_as_of("MARICO", _utc(2026, 12, 31, 12, 0, 0))
+        prior = store.get_prior_pledge("MARICO", as_of_utc=_utc(2026, 12, 31, 12, 0, 0))
+        assert snap_m.latest_pledge is not None
+        assert snap_m.latest_pledge.shp_date == date(2026, 9, 30)
+        assert prior is not None
+        assert prior.shp_date == date(2026, 6, 30)
+
+    with pytest.raises(ValueError, match="timezone"):
+        _parse_opt_iso_dt("2026-12-31T10:00:00")
+
+
+def test_validate_db_path_rejects_wal_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from catalyst_terminal.pit_store.schema import validate_db_path
+
+    db = tmp_path / "pit.db"
+    wal = tmp_path / "pit.db-wal"
+    orig_is_symlink = Path.is_symlink
+
+    def fake_is_symlink(self: Path) -> bool:
+        if self == wal:
+            return True
+        return orig_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+    with pytest.raises(PitStoreValidationError, match="symlink"):
+        validate_db_path(db)

@@ -227,7 +227,11 @@ def parse_legacy_financial_results(
         if not isinstance(entry, Mapping):
             continue
         b_raw = _as_str(entry.get("broadCastDate"))
-        b_ts = parse_nse_timestamp_to_utc(b_raw)
+        try:
+            b_ts = parse_nse_timestamp_to_utc(b_raw)
+        except ExternalPayloadError:
+            dropped += 1
+            continue
         if b_ts is None:
             dropped += 1
             continue
@@ -455,7 +459,13 @@ def parse_shareholding_master(
         record_id = _as_str(entry.get("recordId"))
         if record_id is None:
             continue
-        revised_flag = (_as_str(entry.get("revisedData")) or "").upper() == "Y"
+        revised_flag = (_as_str(entry.get("revisedData")) or "").upper() in {
+            "Y",
+            "YES",
+            "TRUE",
+            "1",
+            "REVISED",
+        } or (_as_str(entry.get("revisedStatus")) or "").upper() == "REVISED"
         rows.append(
             ShareholdingRecord(
                 record_id=record_id,
@@ -560,6 +570,7 @@ def parse_sast_reg29(
                 reported_ts_utc=parse_nse_timestamp_to_utc(
                     _as_str(entry.get("sysTime")) or _as_str(entry.get("timestamp"))
                 ),
+                pct_sold=_parse_float(entry.get("totSaleShare")),
             )
         )
     return tuple(rows)

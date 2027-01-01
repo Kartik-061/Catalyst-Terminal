@@ -7,10 +7,11 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Literal
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 MAX_XBRL_BYTES = 10_485_760  # 10 MB hard cap before XML parsing
+MAX_TEXT_BYTES = 16 * 1024 * 1024  # 16 MB hard cap for JSON/CSV text responses
 DEFAULT_JSON_TTL_SECONDS = 6 * 3600
 DEFAULT_INDEX_CSV_TTL_SECONDS = 24 * 3600
 DEFAULT_MAX_PAGES = 20
@@ -149,7 +150,7 @@ def validate_nsearchives_url(raw_url: str) -> str:
     """Validate an HTTPS nsearchives.nseindia.{in,com} archive URL (.xml, .pdf, .csv)."""
     if not raw_url or raw_url != raw_url.strip():
         raise NseValidationError(f"Invalid archive URL: {raw_url!r}")
-    if any(ch in raw_url for ch in ("\r", "\n", "\t", "\x00")):
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_url):
         raise NseValidationError(f"Control character in archive URL: {raw_url!r}")
     parsed = urlparse(raw_url)
     if parsed.scheme != "https":
@@ -164,9 +165,12 @@ def validate_nsearchives_url(raw_url: str) -> str:
     if parsed.port is not None and parsed.port != 443:
         raise NseValidationError(f"Archive URL port must be 443: {raw_url!r}")
     segments = parsed.path.split("/")
-    if any(seg in {".", ".."} for seg in segments):
-        raise NseValidationError(f"Archive URL contains dot-segments: {raw_url!r}")
-    if not segments or segments[-1].strip().lower() in {"", "null", "none"}:
+    for seg in segments:
+        decoded = unquote(seg)
+        if decoded in {".", ".."} or "/" in decoded or "\\" in decoded:
+            raise NseValidationError(f"Archive URL contains unsafe path segment: {raw_url!r}")
+    tail = unquote(segments[-1]).strip().lower() if segments else ""
+    if tail in {"", "-", "null", "none", "na", "n/a"}:
         raise NseValidationError(f"Archive URL points to null/empty resource: {raw_url!r}")
     return raw_url
 
@@ -232,6 +236,8 @@ def format_utc_iso(dt: datetime | None) -> str | None:
     """Format a timezone-aware datetime as canonical UTC ISO-8601 (YYYY-MM-DDTHH:MM:SSZ)."""
     if dt is None:
         return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise NseValidationError(f"Expected timezone-aware datetime, got {dt!r}")
     return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -440,6 +446,7 @@ class SastRecord:
     pct_acquired: float | None
     pct_after: float | None
     reported_ts_utc: datetime | None
+    pct_sold: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

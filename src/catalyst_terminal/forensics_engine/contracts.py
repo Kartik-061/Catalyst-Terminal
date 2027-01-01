@@ -221,7 +221,12 @@ class CompanyForensicReport:
     symbol: str
     as_of_utc: datetime
     sector_regime: SectorRegime
-    consolidation_scope_used: Literal["CONSOLIDATED", "STANDALONE_FALLBACK", "NONE"]
+    consolidation_scope_used: Literal[
+        "CONSOLIDATED",
+        "STANDALONE_FALLBACK",
+        "STANDALONE_NEWER_THAN_CONSOL",
+        "NONE",
+    ]
     primary_period_end: date | None
     primary_seq_id: str | None
     cfo_to_pat: MetricResult

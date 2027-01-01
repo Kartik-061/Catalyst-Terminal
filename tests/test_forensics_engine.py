@@ -1139,3 +1139,160 @@ def test_v1_1_directional_consol_standalone_cfo_divergence_suppresses_positive_w
     )
     assert rep.consol_standalone_cfo_gap_inr.value == pytest.approx(1_400_000_000.0)
     assert "CONSOL_STANDALONE_CFO_DIVERGENCE" not in {f.code for f in rep.flags}
+
+
+def test_v1_3_regulatory_it_pronoun_boilerplate_override_and_bounded_dotall() -> None:
+    import time
+
+    as_of = _utc(2026, 12, 31, 10, 0, 0)
+    ts = _utc(2026, 12, 10, 10, 0, 0)
+    false_positives = (
+        ("fp1", "Update", "The company conducted an internal investigation and it found no issue."),
+        ("fp2", "Update", "Clarification: no fine was levied and it has no impact on operations."),
+        ("fp3", "Update", "Board reviewed penalty clause; it applies only to delayed vendors."),
+        ("fp4", "Debt", "Clarification: there has been no default on any loan or interest."),
+        ("fp5", "Rating", "Credit rating reaffirmed at AA; no downgrade."),
+        ("fp6", "Key Change", "CFO resignation noted; statutory auditor appointed for FY27."),
+    )
+    for sid, desc, txt in false_positives:
+        ann = AnnouncementRecord(sid, "CO", None, "Co", desc, txt, ts, ts, None, False)
+        rep = evaluate_company_snapshot(
+            _snapshot(symbol="CO", filings=(), as_of_utc=as_of, announcements=(ann,))
+        )
+        codes = {f.code for f in rep.flags}
+        assert "REGULATORY_OR_TAX_NOTICE" not in codes, txt
+        assert "DEFAULT_OR_DEBT_STRESS" not in codes, txt
+        assert "CREDIT_RATING_DOWNGRADE" not in codes, txt
+        assert "AUDITOR_RESIGNATION" not in codes, txt
+
+    true_positives = (
+        (
+            "tp1",
+            "Order",
+            "SEBI adjudication order imposing penalty of Rs 25 lakh for "
+            "violation of trading window closure norms.",
+        ),
+        ("tp2", "Order", "SEBI imposed penalty under Takeover Regulations for delayed disclosure."),
+        ("tp3", "SCN", "SEBI show-cause notice issued; director is not debarred pending order."),
+        ("tp4", "Order", "Order received from SEBI\n imposing penalty of Rs 10 lakh."),
+        ("tp5", "Tax", "IT department search conducted at Mumbai office."),
+    )
+    for sid, desc, txt in true_positives:
+        ann = AnnouncementRecord(sid, "CO", None, "Co", desc, txt, ts, ts, None, False)
+        rep = evaluate_company_snapshot(
+            _snapshot(symbol="CO", filings=(), as_of_utc=as_of, announcements=(ann,))
+        )
+        assert "REGULATORY_OR_TAX_NOTICE" in {f.code for f in rep.flags}, txt
+
+    # Quadratic backtracking check: 40 KB repeated keywords must evaluate rapidly (< 0.25s)
+    evil = "default " * 5000 + "x"
+    ann_evil = AnnouncementRecord("ev", "CO", None, "Co", "Evil", evil, ts, ts, None, False)
+    t0 = time.perf_counter()
+    evaluate_company_snapshot(
+        _snapshot(symbol="CO", filings=(), as_of_utc=as_of, announcements=(ann_evil,))
+    )
+    assert time.perf_counter() - t0 < 0.25
+
+
+def test_v1_3_direct_caller_pit_finiteness_duration_sector_and_scope_guards() -> None:
+    from catalyst_terminal.forensics_engine.events import align_filing_to_nse_bars
+    from catalyst_terminal.forensics_engine.sector import classify_sector_regime
+
+    as_of = _utc(2026, 12, 31, 10, 0, 0)
+    future_ts = _utc(2027, 1, 5, 10, 0, 0)
+
+    # Undated board meeting fails closed; future pledge & future filing filtered out
+    bm_none = BoardMeetingRecord("G", None, "G", date(2027, 1, 2), "Results", "Undated", None, None)
+    future_pledge = PledgeRecord(
+        "G", date(2026, 12, 31), future_ts, 100, 50, 50.0, 40.0, 20, 20.0, "G", None, "G"
+    )
+    nan_filing = _stored_filing(
+        seq_id="nan1",
+        symbol="G",
+        period_start=date(2026, 4, 1),
+        period_end=date(2026, 9, 30),
+        facts=(
+            _fact("CashFlowsFromUsedInOperatingActivities", float("nan"),
+                  start=date(2026, 4, 1), end=date(2026, 9, 30)),
+            _fact("ProfitLossForPeriod", 100.0, start=date(2026, 4, 1), end=date(2026, 9, 30)),
+            _fact("RevenueFromOperations", 1000.0, start=date(2026, 9, 30), end=date(2026, 4, 1)),
+        ),
+    )
+    snap = _snapshot(
+        symbol="G",
+        filings=(nan_filing,),
+        as_of_utc=as_of,
+        board_meetings=(bm_none,),
+        pledge=future_pledge,
+    )
+    rep = evaluate_company_snapshot(snap)
+    codes = {f.code for f in rep.flags}
+    assert "PRE_EARNINGS_BINARY_RISK" not in codes
+    assert "PROMOTER_PLEDGE_HIGH" not in codes
+    assert rep.cfo_to_pat.value is None
+
+    # Non-matching period_end in standalone_snapshot must NOT compare CFO
+    consol_h1 = _stored_filing(
+        seq_id="c1",
+        symbol="G",
+        period_start=date(2026, 4, 1),
+        period_end=date(2026, 9, 30),
+        scope=ConsolidationScope.CONSOLIDATED,
+        facts=(
+            _fact("CashFlowsFromUsedInOperatingActivities", 500_000_000.0,
+                  start=date(2026, 4, 1), end=date(2026, 9, 30)),
+        ),
+    )
+    sa_unk = _stored_filing(
+        seq_id="u1",
+        symbol="G",
+        period_start=date(2026, 4, 1),
+        period_end=date(2026, 9, 30),
+        scope=ConsolidationScope.UNKNOWN,
+        facts=(
+            _fact("CashFlowsFromUsedInOperatingActivities", -900_000_000.0,
+                  start=date(2026, 4, 1), end=date(2026, 9, 30)),
+        ),
+    )
+    rep_unk = evaluate_company_snapshot(
+        _snapshot(symbol="G", filings=(consol_h1,), as_of_utc=as_of),
+        standalone_snapshot=_snapshot(
+            symbol="G", filings=(sa_unk,), as_of_utc=as_of, scope=ConsolidationScope.UNKNOWN
+        ),
+    )
+    assert rep_unk.consol_standalone_cfo_gap_inr.value is None
+
+    # Sector: Non-Banking Finance Company -> SECTOR_EXEMPT_FINANCIALS, normalized exemption
+    nbfc_sec = SecurityRecord(
+        "NB", "NB", "NB", "Non-Banking Finance Company", "EQ", None, (), as_of
+    )
+    assert classify_sector_regime(nbfc_sec, None) == SectorRegime.SECTOR_EXEMPT_FINANCIALS
+    it_sec = SecurityRecord("FOO", "Foo", "FOO", "IT", "EQ", None, (), as_of)
+    th = ForensicsThresholds(extra_financial_exempt_symbols=frozenset({"FOO.NS"}))
+    assert classify_sector_regime(it_sec, None, th) == SectorRegime.SECTOR_EXEMPT_FINANCIALS
+
+    # "First half" must NOT classify as UNAVAILABLE_Q1_Q3_OMITTED
+    h1_missing = _stored_filing(
+        seq_id="h1m",
+        symbol="G",
+        period_start=date(2026, 4, 1),
+        period_end=date(2026, 9, 30),
+        reporting_quarter="First half",
+        facts=(
+            _fact("RevenueFromOperations", 100.0, start=date(2026, 4, 1), end=date(2026, 9, 30)),
+        ),
+    )
+    rep_h1 = evaluate_company_snapshot(
+        _snapshot(symbol="G", filings=(h1_missing,), as_of_utc=as_of)
+    )
+    assert rep_h1.cfo_to_pat.availability == MetricAvailability.UNAVAILABLE_MISSING_FACT
+
+    # Non-UTC offset normalized to UTC in align_filing_to_nse_bars
+    from datetime import timedelta, timezone
+
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    aligned = align_filing_to_nse_bars(
+        datetime(2026, 10, 23, 14, 0, 0, tzinfo=ist_tz),
+        (date(2026, 10, 23), date(2026, 10, 26)),
+    )
+    assert aligned.effective_available_at_utc.utcoffset() == timedelta(0)

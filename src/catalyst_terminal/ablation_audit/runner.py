@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, date, datetime, time
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from catalyst_terminal.ablation_audit.contracts import (
     DEFAULT_STRESS_MULTIPLIERS,
@@ -111,10 +112,25 @@ def _evaluate_symbol_as_of(
         as_of_utc,
         consolidation_scope=ConsolidationScope.STANDALONE,
     )
-    if consol_snap.filings:
+    sa_end = sa_snap.filings[0].period_end if sa_snap.filings else None
+    consol_end = consol_snap.filings[0].period_end if consol_snap.filings else None
+    scope_override: Literal[
+        "CONSOLIDATED",
+        "STANDALONE_FALLBACK",
+        "STANDALONE_NEWER_THAN_CONSOL",
+        "NONE",
+    ] | None = None
+    if consol_snap.filings and sa_snap.filings and (
+        sa_end is not None and consol_end is not None and sa_end > consol_end
+    ):
+        primary_snap = sa_snap
+        compare_sa = None
+        scope_used: ConsolidationScope | None = ConsolidationScope.STANDALONE
+        scope_override = "STANDALONE_NEWER_THAN_CONSOL"
+    elif consol_snap.filings:
         primary_snap = consol_snap
         compare_sa = sa_snap if sa_snap.filings else None
-        scope_used: ConsolidationScope | None = ConsolidationScope.CONSOLIDATED
+        scope_used = ConsolidationScope.CONSOLIDATED
     elif sa_snap.filings:
         primary_snap = sa_snap
         compare_sa = None
@@ -137,6 +153,7 @@ def _evaluate_symbol_as_of(
         prior_pledge=prior_pledge,
         revision_count_180d=rev_count,
         thresholds=thresholds,
+        scope_label_override=scope_override,
     )
 
 
@@ -165,11 +182,11 @@ def _is_h2_excluded(report: CompanyForensicReport) -> bool:
     )
 
 
-def _has_pre_earnings_binary_risk(report: CompanyForensicReport) -> bool:
-    return any(
-        f.severity == ForensicFlagSeverity.RISK and f.code == "PRE_EARNINGS_BINARY_RISK"
-        for f in report.flags
-    )
+def _pre_earnings_meeting_date(report: CompanyForensicReport) -> date | None:
+    for f in report.flags:
+        if f.severity == ForensicFlagSeverity.RISK and f.code == "PRE_EARNINGS_BINARY_RISK":
+            return f.period_end
+    return None
 
 
 def _dedupe_filings(
@@ -277,12 +294,7 @@ def _run_event_study(
         drift_ars: list[tuple[str, float | None]] = []
         s_entry = sym_bars.get(align.actionable_entry_date)
         b_entry = bench_by_date.get(align.actionable_entry_date)
-        b_pre_entry = bench_by_date.get(trading_dates[a_idx - 1]) if a_idx >= 1 else None
-        b_anchor_px = (
-            b_entry.open
-            if (b_entry is not None and b_entry.open is not None)
-            else (b_pre_entry.close if b_pre_entry is not None else None)
-        )
+        b_anchor_px = b_entry.open if (b_entry is not None and b_entry.open is not None) else None
         for offset in _DRIFT_OFFSETS:
             tgt_idx = a_idx + offset
             label = f"OPEN_TO_T+{offset}"
@@ -352,10 +364,20 @@ def _find_next_post_result_entry(
     filings_by_symbol: Mapping[str, Sequence[StoredFiling]],
     symbol: str,
     as_of_utc: datetime,
+    nearest_meeting_date: date | None,
     expires_before: date | None,
     trading_dates: Sequence[date],
-) -> date | None:
-    for filing in filings_by_symbol.get(symbol, ()):
+) -> tuple[date, datetime] | None:
+    sym_filings = filings_by_symbol.get(symbol, ())
+    prior_periods = [
+        f.period_end
+        for f in sym_filings
+        if f.effective_available_at_utc is not None
+        and f.effective_available_at_utc <= as_of_utc
+        and f.period_end is not None
+    ]
+    latest_prior_end = max(prior_periods) if prior_periods else None
+    for filing in sym_filings:
         eff = filing.effective_available_at_utc
         if eff is None or eff <= as_of_utc:
             continue
@@ -365,7 +387,22 @@ def _find_next_post_result_entry(
             return None
         if expires_before is not None and align.actionable_entry_date >= expires_before:
             return None
-        return align.actionable_entry_date
+        is_fresh_period = (
+            filing.revision_type in {FilingRevisionType.ORIGINAL, FilingRevisionType.NEW}
+            and filing.period_end is not None
+            and (latest_prior_end is None or filing.period_end > latest_prior_end)
+        )
+        if nearest_meeting_date is not None and align.event_reaction_date < nearest_meeting_date:
+            if not is_fresh_period:
+                continue
+        elif (
+            filing.revision_type == FilingRevisionType.REVISION
+            and not is_fresh_period
+            and nearest_meeting_date is not None
+            and eff.astimezone(IST).date() < nearest_meeting_date
+        ):
+            continue
+        return align.actionable_entry_date, eff
     return None
 
 
@@ -489,8 +526,12 @@ def run_preregistered_ablation(
         benchmark_series_type=benchmark.series_type,
     )
 
-    window_start_utc = datetime.combine(start_date, time(0, 0, 0), tzinfo=IST).astimezone(UTC)
-    window_end_utc = datetime.combine(end_date, time(23, 59, 59), tzinfo=IST).astimezone(UTC)
+    actual_start = trading_dates[0]
+    actual_end = trading_dates[-1]
+    window_start_utc = datetime.combine(actual_start, time(0, 0, 0), tzinfo=IST).astimezone(UTC)
+    window_end_utc = datetime.combine(actual_end, time(23, 59, 59, 999999), tzinfo=IST).astimezone(
+        UTC
+    )
     filings_in_window = store.list_financial_filings(
         valid_symbols,
         start_utc=window_start_utc,
@@ -536,7 +577,7 @@ def run_preregistered_ablation(
         (HypothesisId.H5_FULL_OVERLAY, "Full Forensic + Event Overlay (H1 + H2 + H3)"),
     )
 
-    span_days = (end_date - start_date).days
+    span_days = (actual_end - actual_start).days
     is_short_window = span_days < SHORT_WINDOW_MIN_DAYS
     survivorship_caveat = (not delistings_included) or (not pit_constituents_supplied)
     is_exploratory = is_short_window or survivorship_caveat
@@ -608,16 +649,30 @@ def run_preregistered_ablation(
                 active_targets: list[tuple[str, float]] = []
                 keep_held: set[str] = set()
                 for sym in surviving:
-                    if _has_pre_earnings_binary_risk(eval_cache[(sym, sig_date)]):
+                    sig_report = eval_cache[(sym, sig_date)]
+                    if any(
+                        f.severity == ForensicFlagSeverity.RISK
+                        and f.code == "PRE_EARNINGS_BINARY_RISK"
+                        for f in sig_report.flags
+                    ):
                         keep_held.add(sym)
-                        post_entry = _find_next_post_result_entry(
+                        bm_dt = _pre_earnings_meeting_date(sig_report)
+                        trigger = _find_next_post_result_entry(
                             filings_by_symbol=filings_by_symbol,
                             symbol=sym,
                             as_of_utc=as_of_utc,
+                            nearest_meeting_date=bm_dt,
                             expires_before=next_exec,
                             trading_dates=trading_dates,
                         )
-                        if post_entry is not None:
+                        if trigger is not None:
+                            post_entry, trigger_eff_utc = trigger
+                            if hid == HypothesisId.H5_FULL_OVERLAY:
+                                post_rep = _evaluate_symbol_as_of(
+                                    store, sym, trigger_eff_utc, thresholds
+                                )
+                                if _is_h1_excluded(post_rep) or _is_h2_excluded(post_rep):
+                                    continue
                             deferred_list.append(
                                 DeferredEntry(
                                     symbol=sym,
@@ -645,7 +700,10 @@ def run_preregistered_ablation(
             config=cfg,
             multipliers=stress_multipliers,
         )
-        run_1x = stress_res[0]
+        run_1x = next(
+            (sr for sr in stress_res if math.isclose(sr.slippage_multiplier, 1.0)),
+            stress_res[0],
+        )
         if hid == HypothesisId.H0_BASELINE:
             baseline_1x = run_1x
             boot_res = None
@@ -687,8 +745,8 @@ def run_preregistered_ablation(
         )
 
     return AblationAuditReport(
-        start_date=start_date,
-        end_date=end_date,
+        start_date=actual_start,
+        end_date=actual_end,
         span_calendar_days=span_days,
         is_short_window=is_short_window,
         delistings_included=delistings_included,

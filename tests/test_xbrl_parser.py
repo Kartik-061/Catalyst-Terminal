@@ -242,3 +242,36 @@ def test_xbrl_period_start_end_falls_back_to_latest_longest_span_without_meta_ta
     parsed = parse_xbrl_filing(xml)
     assert parsed.period_start == date(2026, 4, 1)
     assert parsed.period_end == date(2026, 9, 30)
+
+
+def test_xbrl_parser_resolves_custom_unit_prefixes_and_drops_reversed_contexts() -> None:
+    xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance"
+                xmlns:c="http://www.xbrl.org/2003/iso4217"
+                xmlns:in-bse-fin="http://www.bseindia.com/xbrl/fin/2020-03-31/in-bse-fin">
+      <xbrli:context id="good">
+        <xbrli:entity><xbrli:identifier scheme="x">TEST</xbrli:identifier></xbrli:entity>
+        <xbrli:period>
+          <xbrli:startDate>2026-07-01</xbrli:startDate>
+          <xbrli:endDate>2026-09-30</xbrli:endDate>
+        </xbrli:period>
+      </xbrli:context>
+      <xbrli:context id="reversed">
+        <xbrli:entity><xbrli:identifier scheme="x">TEST</xbrli:identifier></xbrli:entity>
+        <xbrli:period>
+          <xbrli:startDate>2026-09-30</xbrli:startDate>
+          <xbrli:endDate>2026-04-01</xbrli:endDate>
+        </xbrli:period>
+      </xbrli:context>
+      <xbrli:unit id="u_inr"><xbrli:measure>c:INR</xbrli:measure></xbrli:unit>
+      <in-bse-fin:RevenueFromOperations contextRef="good" unitRef="u_inr">
+        1234
+      </in-bse-fin:RevenueFromOperations>
+      <in-bse-fin:ProfitBeforeTax contextRef="reversed" unitRef="u_inr">
+        999
+      </in-bse-fin:ProfitBeforeTax>
+    </xbrli:xbrl>"""
+    parsed = parse_xbrl_filing(xml)
+    tags = [f.tag for f in parsed.facts]
+    assert tags == ["RevenueFromOperations"]
+    assert parsed.facts[0].unit == "iso4217:INR"

@@ -39,15 +39,19 @@ def circular_block_bootstrap_test(
     seed: int = 20261231,
 ) -> BootstrapTestResult:
     """One-sided H_a: E[d_t] > 0 circular block bootstrap centered under H_0."""
-    if isinstance(n_hypotheses, bool) or n_hypotheses <= 0:
+    if isinstance(n_hypotheses, bool) or not isinstance(n_hypotheses, int) or n_hypotheses <= 0:
         raise AblationValidationError(f"n_hypotheses must be positive int, got {n_hypotheses!r}")
-    if isinstance(block_size, bool) or block_size <= 0:
+    if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size <= 0:
         raise AblationValidationError(f"block_size must be positive int, got {block_size!r}")
-    if isinstance(n_resamples, bool) or n_resamples < MIN_BOOTSTRAP_RESAMPLES:
+    if (
+        isinstance(n_resamples, bool)
+        or not isinstance(n_resamples, int)
+        or n_resamples < MIN_BOOTSTRAP_RESAMPLES
+    ):
         raise AblationValidationError(
             f"n_resamples must be >= {MIN_BOOTSTRAP_RESAMPLES}, got {n_resamples!r}"
         )
-    if isinstance(seed, bool):
+    if isinstance(seed, bool) or not isinstance(seed, int):
         raise AblationValidationError(f"seed must be int, got {seed!r}")
 
     values: list[float] = []
@@ -73,6 +77,22 @@ def circular_block_bootstrap_test(
             ci_low_95=obs_mean,
             ci_high_95=obs_mean,
             detail="INSUFFICIENT_OBSERVATIONS",
+        )
+
+    if block_size >= n:
+        obs_mean = sum(values) / n
+        return BootstrapTestResult(
+            n_days=n,
+            obs_mean_daily_excess=obs_mean,
+            block_size=block_size,
+            n_resamples=n_resamples,
+            n_hypotheses=n_hypotheses,
+            seed=seed,
+            raw_p_value=1.0,
+            p_adj_bonferroni=1.0,
+            ci_low_95=obs_mean,
+            ci_high_95=obs_mean,
+            detail="BLOCK_SIZE_EXCEEDS_SAMPLE",
         )
 
     first = values[0]

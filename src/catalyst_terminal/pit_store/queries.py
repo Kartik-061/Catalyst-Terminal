@@ -32,7 +32,10 @@ def _parse_opt_iso_dt(raw: object) -> datetime | None:
         return None
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
-    return datetime.fromisoformat(text).astimezone(UTC)
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"Expected timezone-aware ISO timestamp, got naive {raw!r}")
+    return parsed.astimezone(UTC)
 
 
 def _parse_opt_iso_date(raw: object) -> date | None:
@@ -342,7 +345,7 @@ def select_latest_pledge(
         WHERE symbol = ?
           AND broadcast_ts_utc IS NOT NULL
           AND broadcast_ts_utc <= ?
-        ORDER BY broadcast_ts_utc DESC, shp_date DESC
+        ORDER BY shp_date DESC, broadcast_ts_utc DESC
         LIMIT 1
         """,
         (symbol, as_of_iso),
@@ -358,7 +361,10 @@ def select_prior_pledge(
     symbol: str,
     as_of_iso: str,
 ) -> PledgeRecord | None:
-    rows = conn.execute(
+    latest = select_latest_pledge(conn, symbol=symbol, as_of_iso=as_of_iso)
+    if latest is None or latest.shp_date is None:
+        return None
+    row = conn.execute(
         """
         SELECT company_name, shp_date, broadcast_ts_utc, tot_issued_shares,
                tot_promoter_holding, perc_promoter_holding, perc_promoter_shares_pledged,
@@ -368,14 +374,16 @@ def select_prior_pledge(
         WHERE symbol = ?
           AND broadcast_ts_utc IS NOT NULL
           AND broadcast_ts_utc <= ?
-        ORDER BY broadcast_ts_utc DESC, shp_date DESC
-        LIMIT 2
+          AND shp_date IS NOT NULL
+          AND shp_date < ?
+        ORDER BY shp_date DESC, broadcast_ts_utc DESC
+        LIMIT 1
         """,
-        (symbol, as_of_iso),
-    ).fetchall()
-    if len(rows) < 2:
+        (symbol, as_of_iso, latest.shp_date.isoformat()),
+    ).fetchone()
+    if row is None:
         return None
-    return _row_to_pledge(rows[1])
+    return _row_to_pledge(row)
 
 
 def select_recent_revision_count(
@@ -589,7 +597,7 @@ def select_sast_filings(
         """
         SELECT application_no, symbol, acquirer_name, promoter_type, acq_sale_type,
                acquisition_mode, reg_type, shares_acquired, shares_sold,
-               pct_acquired, pct_after, reported_ts_utc
+               pct_acquired, pct_sold, pct_after, reported_ts_utc
         FROM sast_filings
         WHERE symbol = ?
           AND reported_ts_utc IS NOT NULL
@@ -614,6 +622,7 @@ def select_sast_filings(
             pct_acquired=float(r["pct_acquired"]) if r["pct_acquired"] is not None else None,
             pct_after=float(r["pct_after"]) if r["pct_after"] is not None else None,
             reported_ts_utc=_parse_opt_iso_dt(r["reported_ts_utc"]),
+            pct_sold=float(r["pct_sold"]) if r["pct_sold"] is not None else None,
         )
         for r in rows
     )
