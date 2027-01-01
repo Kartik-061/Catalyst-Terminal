@@ -8,7 +8,7 @@ import os
 import re
 import tempfile
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePath
 
 _C1_OSC_RE = re.compile(r"\x9d[^\x9c\x07\x1b]*(?:\x9c|\x07|\x1b\\)?")
 _C1_CSI_RE = re.compile(r"\x9b(?:[0-?]+[ -/]*[@-~]?|[ -/]+[@-~]|m)")
@@ -32,6 +32,18 @@ class CliValidationError(CliError):
     """Raised when CLI paths, flags, or timestamp inputs fail validation."""
 
 
+def _check_drive_relative(
+    path: PurePath,
+    raw_path: Path | str,
+    *,
+    os_name: str = os.name,
+) -> None:
+    if path.drive and not path.root:
+        raise CliValidationError(f"Drive-relative path refused: {raw_path!r}")
+    if os_name == "nt" and path.root and not path.drive:
+        raise CliValidationError(f"Drive-relative path refused: {raw_path!r}")
+
+
 def _validate_raw_path(raw_path: Path | str) -> Path:
     raw_str = str(raw_path)
     if (
@@ -44,8 +56,7 @@ def _validate_raw_path(raw_path: Path | str) -> Path:
     path = Path(raw_str) if isinstance(raw_path, str) else raw_path
     if not path.parts or path.name in {"", ".", ".."}:
         raise CliValidationError(f"Invalid path: {raw_path!r}")
-    if bool(path.drive) != bool(path.root):
-        raise CliValidationError(f"Drive-relative path refused: {raw_path!r}")
+    _check_drive_relative(path, raw_path)
     for idx, part in enumerate(path.parts):
         if idx == 0 and path.drive:
             continue

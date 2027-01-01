@@ -1096,3 +1096,22 @@ def test_v1_3_io_safety_windows_paths_csv_crlf_bidi_and_cli_sqlite_error(
     )
     assert rc_bad_asof == 2
     assert not never_created.exists()
+
+
+def test_io_safety_drive_relative_check_posix_and_windows() -> None:
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    from catalyst_terminal.reporter_cli.io_safety import _check_drive_relative
+
+    # Valid POSIX absolute path must pass under os_name="posix"
+    posix_abs = PurePosixPath("/tmp/pytest-of-runner/pytest-0/out.html")
+    _check_drive_relative(posix_abs, str(posix_abs), os_name="posix")
+
+    # Windows drive-relative and root-relative paths must raise under os_name="nt"
+    for bad in (PureWindowsPath("C:report.html"), PureWindowsPath(r"\report.html")):
+        with pytest.raises(CliValidationError, match="Drive-relative"):
+            _check_drive_relative(bad, str(bad), os_name="nt")
+
+    # Valid Windows absolute path must pass under os_name="nt"
+    win_abs = PureWindowsPath(r"C:\tmp\report.html")
+    _check_drive_relative(win_abs, str(win_abs), os_name="nt")
