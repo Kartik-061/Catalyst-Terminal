@@ -2,7 +2,9 @@
 
 **Zero-capital, strictly read-only Indian equity Point-in-Time (PIT) filing forensics, earnings-quality analytics, and catalyst alerting.**
 
-Built as part of **Project CODEX** under SEBI's automated execution framework (`zero` broker keys, `zero` order-dispatch functions). The Python core and test suite run **100% offline-deterministic** with minimal runtime dependencies (`defusedxml`, `httpx`) and zero paid API keys. Optional qualitative deep-research workflows for flagged names live separately in [docs/bigdata-workflow.md](docs/bigdata-workflow.md) ([Bigdata.com](https://bigdata.com)) with zero runtime or CI coupling.
+Built as part of **Project CODEX** with `zero` broker keys and `zero` order-dispatch functions. The Python core and test suite run **100% offline-deterministic** with minimal runtime dependencies (`defusedxml`, `httpx`) and zero paid API keys. Optional qualitative deep-research workflows for flagged names live separately in [docs/bigdata-workflow.md](docs/bigdata-workflow.md) ([Bigdata.com](https://bigdata.com)) with zero runtime or CI coupling.
+
+> **"Look, never act" guardrail (`Forge-Terminal`):** Catalyst flags are strictly observational and must **never** be used to skip, sell, or manually alter frozen `Forge-Terminal` selections.
 
 > **CI Status:** GitHub Actions workflow included at [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`ubuntu-latest`, Python `3.13`, `uv sync --locked --extra dev`, `ruff`, `mypy --strict`, `floor_guard.py`, zero-warning `runpy` check, `pytest --cov-branch`).
 
@@ -38,7 +40,7 @@ nse-client ──► pit-store ──► forensics-engine ──┬──► wat
 
 ## Empirical Findings — NIFTY Midcap 150 (`2025-04-01` .. `2026-12-31`)
 
-> **Honesty Banner:** `UNVERIFIED_EXPLORATORY` · `[SHORT_WINDOW_EXPLORATORY]` (`639` calendar days `< 3y`) · `[SURVIVORSHIP_BIAS_CAVEAT]` (current index constituents, no delistings) · Benchmark: **`PRICE_RETURN_ONLY`** (`NIFTYMIDCAP150.NS`: `+17.78%` price return, dividends excluded).  
+> **Honesty Banner:** `UNVERIFIED_EXPLORATORY` · `[SHORT_WINDOW_EXPLORATORY]` (`639` calendar days `< 3y`) · `[SURVIVORSHIP_BIAS_CAVEAT]` (current index constituents, no delistings) · Benchmark: **`PRICE_RETURN_ONLY`** (`NIFTYMIDCAP150.NS`: `+17.78%` price return, dividends excluded). Flag definitions and event-study bucketing logic changed between `V1` and `V1.3` after live runs (`V1.1` regulatory/CFO-divergence updates, `V1.2` calendar-flag exclusion in event study, `V1.3` freshness/re-screening fixes).  
 > Dataset: **`147/150`** Midcap 150 stocks synced with financials (**`2,128`** financial filings, **`2,119`** parsed XBRLs, **`141,457`** announcements, `150/150` valid OHLCV, `0` quarantined), **`1,157`** de-duplicated Event Study releases (`971` deduped).
 
 ### 1. Clean Event Study (Same-Day `PRE_EARNINGS_*` Excluded from Bucketing)
@@ -53,7 +55,7 @@ Buckets: **`CLEAN_INFO = 699`** · **`WATCH = 306`** · **`RISK = 152`**.
 | `OPEN_TO_T+5` | `-0.78%` / `-1.23%` (`60.5%`) | `-0.42%` / `-0.90%` (`59.2%`) | **`-1.62%` / `-2.16%`** (`63.2%`) | **`-84 bps` / `-93 bps`** |
 | `OPEN_TO_T+20` | `-0.62%` / `-1.03%` (`54.9%`) | `-1.39%` / `-2.33%` (`61.0%`) | **`-1.66%` / `-2.70%`** (`61.2%`) | **`-104 bps` / `-167 bps`** |
 
-### 2. Pre-Registered `H0..H5` Ablation (`₹1 Cr`, `15 bps` 1x Slippage, `0.0%` Cash Yield, `n_days = 412`)
+### 2. Locked-Threshold `H0..H5` Ablation (`₹1 Cr`, `15 bps` 1x Slippage, `0.0%` Cash Yield, `n_days = 412`)
 
 | Hypothesis | Pre-Tax Ret | After-Tax Ret (CAGR) | Max DD | Sharpe | Turn | Charges / Tax | `p_adj` | Verdict |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -64,7 +66,7 @@ Buckets: **`CLEAN_INFO = 699`** · **`WATCH = 306`** · **`RISK = 152`**.
 | `H4_QUALITY_GOVERNANCE` | `+12.03%` | `+8.72%` (`+4.90%`) | `-12.80%` | `0.42` | `1.01x` | `₹62.3k` / `₹321.8k` | `1.0000` | **`HYPOTHESIS_REJECTED`** |
 | `H5_FULL_OVERLAY` | `+11.65%` | `+8.45%` (`+4.74%`) | `-12.81%` | `0.41` | `0.99x` | `₹59.4k` / `₹315.1k` | `1.0000` | **`HYPOTHESIS_REJECTED`** |
 
-**Takeaway:** Although `RISK` flags show negative post-release abnormal drift (`-84` to `-167 bps` median vs `CLEAN_INFO`) and `H1_QUALITY` adds **`+72 bps` Pre-Tax** (`+13.03%` vs `+12.31%`), higher monthly turnover (`0.90x` vs `0.60x`) adds **`+₹71.8k` STCG tax** and **`+₹11.7k` charges**, compressing the `1x` After-Tax edge to just **`+3 bps`** (`+10.11%` vs `+10.08%`, `p_adj = 1.0000`) and flipping negative at `2x`/`3x` slippage stress (`+9.59%`/`+9.10%` vs `+9.72%`/`+9.38%`). **Catalyst-Terminal is therefore intentionally deployed as a human-in-the-loop forensic radar paired with [Bigdata.com](https://bigdata.com), never as an automated sell overlay.**
+**Takeaway:** Unfiltered `H0_BASELINE` returned **`+12.31%` Pre-Tax (`+10.08%` After-Tax) vs `+17.78%` for the price-only NIFTY Midcap 150 index**. `RISK` flags show a descriptive pattern; no significance test was run on the event study (`-84` to `-167 bps` median vs `CLEAN_INFO`). While `H1_QUALITY` adds **`+72 bps` Pre-Tax** (`+13.03%` vs `+12.31%`), higher monthly turnover (`0.90x` vs `0.60x`) adds **`+₹71.8k` STCG tax** and **`+₹11.7k` charges**, compressing the `1x` After-Tax edge to just **`+3 bps`** (`+10.11%` vs `+10.08%`, `p_adj = 1.0000`) and flipping negative at `2x`/`3x` slippage stress (`+9.59%`/`+9.10%` vs `+9.72%`/`+9.38%`). Flag definitions and event-study bucketing logic changed between `V1` and `V1.3` after live runs. **Catalyst-Terminal is therefore strictly observational ("look, never act"): deployed as a human-in-the-loop forensic radar paired with [Bigdata.com](https://bigdata.com), its flags must never be used to skip, sell, or manually alter frozen `Forge-Terminal` selections.**
 
 *(V1.2/V1.3 SQLite covering/composite indexes reduced full `150`-stock ablation runtime from `5m 33s` → `49.5s` with V1.3 freshness and post-earnings re-screening enabled.)*
 
@@ -100,7 +102,7 @@ uv run catalyst triage \
   --symbols COFORGE,FEDERALBNK,MARICO \
   --out-dir data/live/reports
 
-# 4) Run locked pre-registered offline ablation audit
+# 4) Run locked-threshold offline ablation audit
 uv run catalyst ablation \
   --db data/live/catalyst_pit.db \
   --ohlcv-dir data/cache/ohlcv \
@@ -124,7 +126,7 @@ uv run python -W error::RuntimeWarning -m catalyst_terminal.reporter_cli --help
 uv run pytest --cov=src/catalyst_terminal --cov-branch --cov-report=term-missing
 ```
 
-All tests are 100% offline (`MockTransport` + `tmp_path` + autouse socket blocker in `tests/conftest.py`). Latest verified suite: **`169 passed`**, **`90.52%`** branch+line coverage.
+All tests are 100% offline (`MockTransport` + `tmp_path` + autouse socket blocker in `tests/conftest.py`). Latest verified suite: **`170 passed`**, **`90.53%`** branch+line coverage.
 
 ---
 
